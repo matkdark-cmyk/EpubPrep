@@ -54,6 +54,42 @@ export interface AppSettings {
   renameTemplate: string;
   preferredLanguage: string;
   theme: ThemePreference;
+  watchDownloadsEnabled: boolean;
+  watchDownloadsDir: string;
+  autoNormalizeDetected: boolean;
+}
+
+export interface CollectionModification {
+  field: string;
+  before: string;
+  after: string;
+}
+
+export interface CollectionRecord {
+  id: number;
+  sourcePath: string;
+  outputFileName: string;
+  destinationPath: string;
+  title: string;
+  author: string;
+  series: string | null;
+  seriesIndex: string | null;
+  isbn: string;
+  publisher: string;
+  language: string;
+  coverDataUrl: string | null;
+  modifiedAt: string;
+  sentToNasAt: string;
+  transferMode: TransferMode;
+  backupPath: string;
+  sizeBytes: number;
+  modifications: CollectionModification[];
+}
+
+export interface WatcherDetectedPayload {
+  books: EpubBook[];
+  errors: EpubReadError[];
+  watchedDir: string;
 }
 
 export interface CanonicalAlias {
@@ -287,6 +323,10 @@ export interface EpubPrepApi {
   saveSessionSnapshot: (snapshot: WorkspaceSessionSnapshot) => Promise<void>;
   loadSessionSnapshot: () => Promise<RestoredSessionPayload>;
   clearUpdateRestoredFlag: () => Promise<void>;
+  listCollectionHistory: () => Promise<CollectionRecord[]>;
+  deleteCollectionEntry: (id: number) => Promise<boolean>;
+  onWatcherEpubDetected: (listener: (payload: WatcherDetectedPayload) => void) => () => void;
+  scanWatchedFolderNow: () => Promise<ScanResult>;
 }
 
 declare global {

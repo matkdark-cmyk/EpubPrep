@@ -4,6 +4,7 @@ import type {
   AppUpdateState,
   BookNormalizationProposal,
   CanonicalAlias,
+  CollectionRecord,
   DirectoryAccessResult,
   EpubBook,
   EpubPrepApi,
@@ -13,6 +14,7 @@ import type {
   RestoredSessionPayload,
   ScanResult,
   SelectedCoverDraft,
+  WatcherDetectedPayload,
   WorkspaceSessionSnapshot,
 } from '../src/types/epub.ts';
 
@@ -88,6 +90,20 @@ const epubPrepApi: EpubPrepApi = {
     ipcRenderer.invoke('session:load-snapshot'),
   clearUpdateRestoredFlag: (): Promise<void> =>
     ipcRenderer.invoke('session:clear-updated-flag'),
+  listCollectionHistory: (): Promise<CollectionRecord[]> =>
+    ipcRenderer.invoke('db:list-collection'),
+  deleteCollectionEntry: (id: number): Promise<boolean> =>
+    ipcRenderer.invoke('db:delete-collection-entry', id),
+  onWatcherEpubDetected: (listener: (payload: WatcherDetectedPayload) => void): (() => void) => {
+    const handler = (_ipcEvent: Electron.IpcRendererEvent, payload: WatcherDetectedPayload) => {
+      listener(payload);
+    };
+    ipcRenderer.on('watcher:epub-detected', handler);
+    return () => {
+      ipcRenderer.removeListener('watcher:epub-detected', handler);
+    };
+  },
+  scanWatchedFolderNow: (): Promise<ScanResult> => ipcRenderer.invoke('watcher:scan-now'),
 };
 
 contextBridge.exposeInMainWorld('epubPrep', epubPrepApi);

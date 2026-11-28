@@ -21,11 +21,15 @@ import {
   saveWorkspaceSession,
 } from './updater/sessionStore.ts';
 import { testDirectoryAccessPath } from './utils/fsCheck.ts';
+import { DownloadsWatcher } from './watcher/downloadsWatcher.ts';
 import type {
   AppSettings,
   AppUpdateState,
+  BookDraft,
   BookNormalizationProposal,
   CanonicalAlias,
+  CollectionModification,
+  CollectionRecord,
   DirectoryAccessResult,
   EpubBook,
   ExportBatchSummary,
@@ -42,6 +46,7 @@ const isSmokeTest = process.argv.includes('--smoke-test') || process.env.ELECTRO
 let mainWindow: BrowserWindow | null = null;
 let db: EpubPrepDatabase | null = null;
 let updater: AutoUpdaterController | null = null;
+let downloadsWatcher: DownloadsWatcher | null = null;
 let isHandlingFatalError = false;
 
 function appendErrorLog(scope: string, error: unknown): void {
@@ -111,9 +116,136 @@ function registerGlobalErrorHandlers(): void {
 
 function getDb(): EpubPrepDatabase {
   if (!db) {
-    db = createUserDataDatabase(app.getPath('userData'));
+    let defaultDownloadsDir = '';
+    try {
+      defaultDownloadsDir = app.getPath('downloads');
+    } catch {
+      defaultDownloadsDir = '';
+    }
+    db = createUserDataDatabase(app.getPath('userData'), defaultDownloadsDir);
   }
   return db;
+}
+
+function truncateHistoryValue(value: string, maxLen = 110): string {
+  const clean = value.replace(/\s+/g, ' ').trim();
+  if (!clean) return '—';
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen - 1)}…`;
+}
+
+function buildCollectionModifications(
+  book: EpubBook,
+  draft: BookDraft,
+  coverDimensions?: { width: number; height: number } | null
+): CollectionModification[] {
+  const diffs: CollectionModification[] = [];
+
+  const compare = (label: string, beforeRaw: string | null | undefined, afterRaw: string) => {
+    const before = (beforeRaw ?? '').trim();
+    const after = afterRaw.trim();
+    if (before !== after) {
+      diffs.push({
+        field: label,
+        before: truncateHistoryValue(before),
+        after: truncateHistoryValue(after),
+      });
+    }
+  };
+
+  compare('Título', book.title, draft.title);
+  compare('Autor', book.authorDisplay, draft.author);
+  compare('Serie', book.series ?? '', draft.series);
+  compare('Índice de serie', book.seriesIndex ?? '', draft.seriesIndex);
+  compare('Editorial', book.publisher, draft.publisher);
+  compare('Fecha', book.date, draft.date);
+  compare('ISBN', book.isbn, draft.isbn);
+  compare('Idioma', book.language, draft.language);
+
+  if (book.description.trim() !== draft.description.trim()) {
+    diffs.push({
+      field: 'Sinopsis',
+      before: book.description.trim() ? truncateHistoryValue(book.description, 70) : 'Sin sinopsis',
+      after: draft.description.trim() ? truncateHistoryValue(draft.description, 70) : 'Eliminada',
+    });
+  }
+
+  if (draft.selectedCover) {
+    const beforeDims =
+      book.cover?.width && book.cover?.height
+        ? `${book.cover.width} × ${book.cover.height}`
+        : book.cover
+          ? 'Portada original'
+          : 'Sin portada';
+    const afterDims = coverDimensions
+      ? `${coverDimensions.width} × ${coverDimensions.height}`
+      : draft.selectedCover.width && draft.selectedCover.height
+        ? `${draft.selectedCover.width} × ${draft.selectedCover.height}`
+        : 'Optimizada';
+    diffs.push({
+      field: 'Portada',
+      before: beforeDims,
+      after: `${afterDims} (${draft.selectedCover.label})`,
+    });
+  }
+
+  if (diffs.length === 0) {
+    diffs.push({
+      field: 'Empaquetado',
+      before: `EPUB ${book.epubVersion}`,
+      after: 'Metadatos EPUB 2 + EPUB 3 verificados y archivo renombrado',
+    });
+  }
+
+  return diffs;
+}
+
+async function createCollectionCoverThumbnail(
+  book: EpubBook,
+  draft: BookDraft
+): Promise<string | null> {
+  try {
+    let rawBuffer: Buffer | null = null;
+    const selected = draft.selectedCover;
+
+    if (selected?.dataUrl) {
+      const commaIdx = selected.dataUrl.indexOf(',');
+      if (commaIdx >= 0) {
+        rawBuffer = Buffer.from(selected.dataUrl.slice(commaIdx + 1), 'base64');
+      }
+    } else if (selected?.localPath) {
+      rawBuffer = await fs.readFile(selected.localPath);
+    } else if (selected?.remoteUrl) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 5000);
+      try {
+        const res = await fetch(selected.remoteUrl, { signal: controller.signal });
+        if (res.ok) {
+          rawBuffer = Buffer.from(await res.arrayBuffer());
+        }
+      } finally {
+        clearTimeout(timeout);
+      }
+    } else if (book.cover?.dataUrl) {
+      const commaIdx = book.cover.dataUrl.indexOf(',');
+      if (commaIdx >= 0) {
+        rawBuffer = Buffer.from(book.cover.dataUrl.slice(commaIdx + 1), 'base64');
+      }
+    }
+
+    if (!rawBuffer || rawBuffer.byteLength === 0) {
+      return null;
+    }
+
+    const resized = await sharp(rawBuffer)
+      .resize({ width: 220, height: 330, fit: 'inside', withoutEnlargement: true })
+      .jpeg({ quality: 80, mozjpeg: true })
+      .toBuffer();
+
+    return `data:image/jpeg;base64,${resized.toString('base64')}`;
+  } catch {
+    return book.cover?.dataUrl ?? null;
+  }
 }
 
 function inferImageMime(filePath: string, sharpFormat?: string): string {
@@ -201,7 +333,9 @@ function registerIpcHandlers(): void {
     if (result.canceled || result.filePaths.length === 0) {
       return { books: [], errors: [], totalFound: 0 };
     }
-    return scanEpubPaths(result.filePaths);
+    const scan = await scanEpubPaths(result.filePaths);
+    downloadsWatcher?.markPathsKnown(scan.books.map((b) => b.filePath));
+    return scan;
   });
 
   ipcMain.handle('epub:select-folder', async (): Promise<ScanResult> => {
@@ -213,7 +347,9 @@ function registerIpcHandlers(): void {
     if (result.canceled || result.filePaths.length === 0) {
       return { books: [], errors: [], totalFound: 0 };
     }
-    return scanEpubPaths(result.filePaths);
+    const scan = await scanEpubPaths(result.filePaths);
+    downloadsWatcher?.markPathsKnown(scan.books.map((b) => b.filePath));
+    return scan;
   });
 
   ipcMain.handle('epub:scan-paths', async (_event, paths: unknown): Promise<ScanResult> => {
@@ -226,7 +362,9 @@ function registerIpcHandlers(): void {
     if (validPaths.length === 0) {
       return { books: [], errors: [], totalFound: 0 };
     }
-    return scanEpubPaths(validPaths);
+    const scan = await scanEpubPaths(validPaths);
+    downloadsWatcher?.markPathsKnown(scan.books.map((b) => b.filePath));
+    return scan;
   });
 
   // SQLite settings & canonical dictionary IPC
@@ -238,7 +376,35 @@ function registerIpcHandlers(): void {
     if (!partial || typeof partial !== 'object') {
       return getDb().getSettings();
     }
-    return getDb().saveSettings(partial as Partial<AppSettings>);
+    const saved = getDb().saveSettings(partial as Partial<AppSettings>);
+    downloadsWatcher?.updateConfig({
+      enabled: saved.watchDownloadsEnabled,
+      dir: saved.watchDownloadsDir,
+    });
+    return saved;
+  });
+
+  // Collection history IPC
+  ipcMain.handle('db:list-collection', (): CollectionRecord[] => {
+    return getDb().listCollectionRecords();
+  });
+
+  ipcMain.handle('db:delete-collection-entry', (_event, id: unknown): boolean => {
+    if (typeof id !== 'number' || !Number.isInteger(id)) {
+      return false;
+    }
+    return getDb().deleteCollectionRecord(id);
+  });
+
+  ipcMain.handle('watcher:scan-now', async (): Promise<ScanResult> => {
+    if (downloadsWatcher) {
+      return downloadsWatcher.scanNow();
+    }
+    const currentSettings = getDb().getSettings();
+    if (!currentSettings.watchDownloadsDir) {
+      return { books: [], errors: [], totalFound: 0 };
+    }
+    return scanEpubPaths([currentSettings.watchDownloadsDir]);
   });
 
   ipcMain.handle('db:list-canonical-authors', (): CanonicalAlias[] => {
@@ -361,8 +527,9 @@ function registerIpcHandlers(): void {
         return { total: 0, succeeded: 0, failed: 0, results: [] };
       }
 
+      const exportRequests = items as ExportBookRequest[];
       const currentSettings = getDb().getSettings();
-      return exportApprovedBatch(items as ExportBookRequest[], {
+      const summary = await exportApprovedBatch(exportRequests, {
         settings: currentSettings,
         onProgress: (progress) => {
           if (!event.sender.isDestroyed()) {
@@ -370,6 +537,46 @@ function registerIpcHandlers(): void {
           }
         },
       });
+
+      // Record every successfully exported book into persistent SQLite "Mi colección" history
+      const requestByBookId = new Map(exportRequests.map((req) => [req.book.id, req]));
+      const sentTimestamp = new Date().toISOString();
+      for (const result of summary.results) {
+        if (!result.ok) continue;
+        const req = requestByBookId.get(result.bookId);
+        if (!req) continue;
+        try {
+          const coverDataUrl = await createCollectionCoverThumbnail(req.book, req.draft);
+          const modifications = buildCollectionModifications(
+            req.book,
+            req.draft,
+            result.coverDimensions
+          );
+          getDb().addCollectionRecord({
+            sourcePath: req.book.filePath,
+            outputFileName: result.outputFileName ?? req.book.fileName,
+            destinationPath: result.destinationPath ?? currentSettings.nasIngestPath,
+            title: req.draft.title.trim() || req.book.title || req.book.fileName,
+            author: req.draft.author.trim() || req.book.authorDisplay || 'Autor desconocido',
+            series: req.draft.series.trim() || null,
+            seriesIndex: req.draft.seriesIndex.trim() || null,
+            isbn: req.draft.isbn.trim(),
+            publisher: req.draft.publisher.trim(),
+            language: req.draft.language.trim() || req.book.language || 'es',
+            coverDataUrl,
+            modifiedAt: sentTimestamp,
+            sentToNasAt: sentTimestamp,
+            transferMode: currentSettings.transferMode,
+            backupPath: result.backupPath ?? '',
+            sizeBytes: result.sizeBytes ?? req.book.fileSizeBytes,
+            modifications,
+          });
+        } catch (error) {
+          appendErrorLog('collection:record', error);
+        }
+      }
+
+      return summary;
     }
   );
 
@@ -557,6 +764,19 @@ if (!hasSingleInstanceLock) {
     await createMainWindow();
     if (!isSmokeTest) {
       updater.startAutomaticSchedule();
+
+      const initialSettings = getDb().getSettings();
+      downloadsWatcher = new DownloadsWatcher({
+        enabled: initialSettings.watchDownloadsEnabled,
+        dir: initialSettings.watchDownloadsDir,
+        onDetected: (payload) => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('watcher:epub-detected', payload);
+          }
+        },
+        onLogError: appendErrorLog,
+      });
+      downloadsWatcher.start();
     }
 
     app.on('activate', () => {
@@ -568,6 +788,8 @@ if (!hasSingleInstanceLock) {
 }
 
 function finalizeResources(): void {
+  downloadsWatcher?.stop();
+  downloadsWatcher = null;
   updater?.stop();
   cleanupTempFilesSync();
   if (db) {

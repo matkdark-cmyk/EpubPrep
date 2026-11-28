@@ -57,6 +57,13 @@ export function SettingsModal({
   const [backupDir, setBackupDir] = useState(settings.backupDir);
   const [transferMode, setTransferMode] = useState<TransferMode>(settings.transferMode);
   const [renameTemplate, setRenameTemplate] = useState(settings.renameTemplate);
+  const [watchDownloadsEnabled, setWatchDownloadsEnabled] = useState(
+    settings.watchDownloadsEnabled
+  );
+  const [watchDownloadsDir, setWatchDownloadsDir] = useState(settings.watchDownloadsDir);
+  const [autoNormalizeDetected, setAutoNormalizeDetected] = useState(
+    settings.autoNormalizeDetected
+  );
 
   const [nasCheck, setNasCheck] = useState<DirectoryAccessResult | null>(null);
   const [isTestingNas, setIsTestingNas] = useState(false);
@@ -108,19 +115,23 @@ export function SettingsModal({
     }
   }, [nasIngestPath]);
 
-  const handleBrowseFolder = useCallback(async (target: 'nas' | 'backup') => {
+  const handleBrowseFolder = useCallback(async (target: 'nas' | 'backup' | 'downloads') => {
     if (!window.epubPrep) return;
-    const picked = await window.epubPrep.selectDirectoryDialog(
+    const dialogTitle =
       target === 'nas'
         ? 'Seleccionar carpeta ingest del NAS'
-        : 'Seleccionar carpeta local de respaldos'
-    );
+        : target === 'backup'
+          ? 'Seleccionar carpeta local de respaldos'
+          : 'Seleccionar carpeta de Descargas a vigilar';
+    const picked = await window.epubPrep.selectDirectoryDialog(dialogTitle);
     if (!picked) return;
     if (target === 'nas') {
       setNasIngestPath(picked);
       setNasCheck(null);
-    } else {
+    } else if (target === 'backup') {
       setBackupDir(picked);
+    } else {
+      setWatchDownloadsDir(picked);
     }
   }, []);
 
@@ -133,12 +144,24 @@ export function SettingsModal({
         backupDir: backupDir.trim(),
         transferMode,
         renameTemplate: renameTemplate.trim() || '{author} - {series_part}{title}.epub',
+        watchDownloadsEnabled,
+        watchDownloadsDir: watchDownloadsDir.trim(),
+        autoNormalizeDetected,
       });
       setSaveMessage('Configuración guardada en SQLite correctamente.');
     } finally {
       setIsSaving(false);
     }
-  }, [backupDir, nasIngestPath, onSaveSettings, renameTemplate, transferMode]);
+  }, [
+    autoNormalizeDetected,
+    backupDir,
+    nasIngestPath,
+    onSaveSettings,
+    renameTemplate,
+    transferMode,
+    watchDownloadsDir,
+    watchDownloadsEnabled,
+  ]);
 
   const handleAddAlias = useCallback(async () => {
     setAliasError(null);
@@ -395,6 +418,65 @@ export function SettingsModal({
                     {renamePreview}
                   </span>
                 </p>
+              </div>
+
+              {/* Automatic Downloads Watcher */}
+              <div className="space-y-3 border-t border-[#DDD4C5] pt-5 dark:border-[#332D27]">
+                <div>
+                  <h3 className="text-xs font-semibold text-[#2E2924] dark:text-[#E5DFD3]">
+                    Detección automática de descargas (.epub)
+                  </h3>
+                  <p className="mt-0.5 text-xs text-[#6B6155] dark:text-[#A09688]">
+                    Cuando descargues libros compatibles en esta carpeta, EpubPrep los importará
+                    automáticamente, los separará por saga y los dejará ordenados para tu revisión.
+                  </p>
+                </div>
+
+                <label className="flex cursor-pointer items-center gap-2.5 text-xs font-medium text-[#1E1B18] dark:text-[#EDE8DF]">
+                  <input
+                    type="checkbox"
+                    checked={watchDownloadsEnabled}
+                    onChange={(e) => setWatchDownloadsEnabled(e.target.checked)}
+                    className="h-4 w-4 accent-[#1F4E43]"
+                  />
+                  <span>Activar detección automática de archivos .epub nuevos</span>
+                </label>
+
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    id="watch-downloads-dir-input"
+                    type="text"
+                    value={watchDownloadsDir}
+                    onChange={(e) => setWatchDownloadsDir(e.target.value)}
+                    disabled={!watchDownloadsEnabled}
+                    placeholder="C:\Users\TuUsuario\Downloads"
+                    className="book-paper min-w-[260px] flex-1 rounded-lg border border-[#D4CBB9] px-3 py-2 font-mono text-xs text-[#1E1B18] disabled:opacity-55 focus:border-[#1F4E43] focus:outline-none focus:ring-2 focus:ring-[#1F4E43]/20 dark:border-[#3B342C] dark:text-[#EDE8DF] dark:focus:border-[#5AB39C]"
+                  />
+                  {window.epubPrep && (
+                    <button
+                      type="button"
+                      disabled={!watchDownloadsEnabled}
+                      onClick={() => void handleBrowseFolder('downloads')}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#CFC5B4] bg-[#F6F1E7] px-3 py-2 text-xs font-medium text-[#2E2924] transition-colors hover:bg-[#ECE4D5] disabled:opacity-55 dark:border-[#3E372F] dark:bg-[#27231E] dark:text-[#E5DFD3] dark:hover:bg-[#322D27] whitespace-nowrap"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" />
+                      Explorar
+                    </button>
+                  )}
+                </div>
+
+                <label className="flex cursor-pointer items-center gap-2.5 text-xs text-[#5C5347] dark:text-[#C0B7AA]">
+                  <input
+                    type="checkbox"
+                    checked={autoNormalizeDetected}
+                    disabled={!watchDownloadsEnabled}
+                    onChange={(e) => setAutoNormalizeDetected(e.target.checked)}
+                    className="h-4 w-4 accent-[#1F4E43] disabled:opacity-50"
+                  />
+                  <span>
+                    Buscar y proponer metadatos y portadas automáticamente al detectar nuevos EPUB
+                  </span>
+                </label>
               </div>
             </div>
           ) : (

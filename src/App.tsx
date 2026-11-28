@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Download,
   FilePlus2,
   FolderOpen,
   HardDriveUpload,
   Info,
+  Layers,
+  List,
   Loader2,
   Moon,
   RefreshCw,
@@ -16,6 +19,7 @@ import {
   X,
 } from 'lucide-react';
 import { BookTable } from './components/BookTable.tsx';
+import { CollectionView } from './components/CollectionView.tsx';
 import { CoverPicker } from './components/CoverPicker.tsx';
 import { ExportModal } from './components/ExportModal.tsx';
 import { SettingsModal } from './components/SettingsModal.tsx';
@@ -32,12 +36,14 @@ import {
   revertFieldToOriginal,
   type SequenceSortMode,
 } from './lib/reviewHelpers.ts';
+import { autoOrganizeBooksAndDrafts } from './lib/seriesGrouping.ts';
 import type {
   AppSettings,
   AppUpdateState,
   BookDraft,
   BookNormalizationProposal,
   CanonicalAlias,
+  CollectionRecord,
   EpubBook,
   EpubReadError,
   ExportBatchSummary,
@@ -51,6 +57,8 @@ import type {
 } from './types/epub.ts';
 
 type ThemeMode = 'light' | 'dark';
+type WorkspaceTab = 'editor' | 'collection';
+type BookViewMode = 'grouped' | 'flat';
 
 const DEFAULT_BROWSER_SETTINGS: AppSettings = {
   nasIngestPath: '\\\\192.168.31.13\\docker\\calibre-web-automated\\ingest',
@@ -59,6 +67,9 @@ const DEFAULT_BROWSER_SETTINGS: AppSettings = {
   renameTemplate: '{author} - {series_part}{title}.epub',
   preferredLanguage: 'es',
   theme: 'light',
+  watchDownloadsEnabled: true,
+  watchDownloadsDir: '',
+  autoNormalizeDetected: true,
 };
 
 function getInitialTheme(): ThemeMode {
@@ -90,6 +101,10 @@ export default function App() {
   const [settings, setSettings] = useState<AppSettings>(loadBrowserSettings);
   const [canonicalAuthors, setCanonicalAuthors] = useState<CanonicalAlias[]>([]);
   const [canonicalSeries, setCanonicalSeries] = useState<CanonicalAlias[]>([]);
+
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>('editor');
+  const [viewMode, setViewMode] = useState<BookViewMode>('grouped');
+  const [collectionRecords, setCollectionRecords] = useState<CollectionRecord[]>([]);
 
   const [books, setBooks] = useState<EpubBook[]>([]);
   const [draftsById, setDraftsById] = useState<Record<string, BookDraft>>({});
@@ -130,6 +145,13 @@ export default function App() {
   const dragCounterRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const booksRef = useRef<EpubBook[]>(books);
+  const draftsRef = useRef<Record<string, BookDraft>>(draftsById);
+  const proposalsRef = useRef<Record<string, BookNormalizationProposal>>(proposalsById);
+
+  booksRef.current = books;
+  draftsRef.current = draftsById;
+  proposalsRef.current = proposalsById;
 
   const theme = settings.theme;
 
@@ -179,14 +201,16 @@ export default function App() {
       window.epubPrep.getAppVersion(),
       window.epubPrep.getUpdateState(),
       window.epubPrep.loadSessionSnapshot(),
+      window.epubPrep.listCollectionHistory(),
     ])
-      .then(async ([savedSettings, authors, series, version, currentUpdate, restored]) => {
+      .then(async ([savedSettings, authors, series, version, currentUpdate, restored, history]) => {
         if (!active) return;
         setSettings(savedSettings);
         setCanonicalAuthors(authors);
         setCanonicalSeries(series);
         setAppVersion(version);
         setUpdateState(currentUpdate);
+        setCollectionRecords(history);
 
         let restoredBooksCount = 0;
         let restoredDraftsCount = 0;
@@ -429,27 +453,135 @@ export default function App() {
     setCanonicalSeries((prev) => prev.filter((item) => item.id !== id));
   }, []);
 
-  const mergeScanResult = useCallback((result: ScanResult) => {
-    if (result.books.length > 0) {
-      setBooks((prev) => {
+  const mergeScanResult = useCallback(
+    (result: ScanResult, options?: { source?: 'manual' | 'watcher'; watchedDir?: string }) => {
+      if (result.books.length > 0) {
         const byPath = new Map<string, EpubBook>();
-        for (const item of prev) byPath.set(item.filePath, item);
+        for (const item of booksRef.current) byPath.set(item.filePath, item);
         for (const item of result.books) byPath.set(item.filePath, item);
-        return Array.from(byPath.values());
-      });
-      setDraftsById((prev) => {
-        const next = { ...prev };
-        for (const book of result.books) {
-          if (!next[book.id]) {
-            next[book.id] = createInitialDraft(book);
+        const combined = Array.from(byPath.values());
+
+        const draftsWithAll: Record<string, BookDraft> = { ...draftsRef.current };
+        for (const item of combined) {
+          if (!draftsWithAll[item.id]) {
+            draftsWithAll[item.id] = createInitialDraft(item);
           }
         }
-        return next;
-      });
+
+        const organized = autoOrganizeBooksAndDrafts(
+          combined,
+          draftsWithAll,
+          proposalsRef.current
+        );
+        booksRef.current = organized.orderedBooks;
+        draftsRef.current = organized.draftsById;
+
+        setBooks(organized.orderedBooks);
+        setDraftsById(organized.draftsById);
+
+        if (options?.source === 'watcher') {
+          setNotice(
+            `Se ${result.books.length === 1 ? 'detectó 1 libro EPUB nuevo' : `detectaron ${result.books.length} libros EPUB nuevos`} en Descargas${organized.sagaCount > 0 ? ` y se organizaron automáticamente en ${organized.sagaCount} ${organized.sagaCount === 1 ? 'bloque de saga' : 'bloques de saga'}` : ''}. Revísalos antes de exportar al NAS.`
+          );
+        } else {
+          setActiveTab('editor');
+          if (organized.sagaCount > 0) {
+            setNotice(
+              `Libros separados y ordenados automáticamente en ${organized.sagaCount} ${organized.sagaCount === 1 ? 'bloque de saga' : 'bloques de saga'} para tu revisión final.`
+            );
+          }
+        }
+      }
+      if (result.errors.length > 0) {
+        setErrors((prev) => [...result.errors, ...prev].slice(0, 20));
+      }
+    },
+    []
+  );
+
+  // Automatic Downloads folder watcher listener
+  useEffect(() => {
+    if (!window.epubPrep) return;
+    const unsubscribe = window.epubPrep.onWatcherEpubDetected((payload) => {
+      if (payload.books.length === 0 && payload.errors.length === 0) return;
+
+      mergeScanResult(
+        {
+          books: payload.books,
+          errors: payload.errors,
+          totalFound: payload.books.length,
+        },
+        { source: 'watcher', watchedDir: payload.watchedDir }
+      );
+
+      if (payload.books.length > 0 && settings.autoNormalizeDetected && window.epubPrep) {
+        setIsNormalizing(true);
+        void window.epubPrep
+          .normalizeBooks(payload.books)
+          .then((proposals) => {
+            const addedProposals: Record<string, BookNormalizationProposal> = {};
+            for (const prop of proposals) {
+              addedProposals[prop.bookId] = prop;
+            }
+            const mergedProposals = { ...proposalsRef.current, ...addedProposals };
+            proposalsRef.current = mergedProposals;
+            setProposalsById(mergedProposals);
+
+            const organized = autoOrganizeBooksAndDrafts(
+              booksRef.current,
+              draftsRef.current,
+              mergedProposals
+            );
+            booksRef.current = organized.orderedBooks;
+            draftsRef.current = organized.draftsById;
+            setBooks(organized.orderedBooks);
+            setDraftsById(organized.draftsById);
+
+            const totalSuggestions = proposals.reduce((acc, p) => acc + p.suggestions.length, 0);
+            const totalCovers = proposals.reduce((acc, p) => acc + p.coverCandidates.length, 0);
+            setNotice(
+              `Descarga detectada (${payload.books.length} ${payload.books.length === 1 ? 'libro' : 'libros'}): ordenados automáticamente con ${totalSuggestions} ${totalSuggestions === 1 ? 'sugerencia' : 'sugerencias'} y ${totalCovers} ${totalCovers === 1 ? 'portada candidata' : 'portadas candidatas'} listas para tu revisión.`
+            );
+          })
+          .catch(() => {
+            // Keep detected books loaded even if remote provider check fails offline
+          })
+          .finally(() => {
+            setIsNormalizing(false);
+          });
+      }
+    });
+    return unsubscribe;
+  }, [mergeScanResult, settings.autoNormalizeDetected]);
+
+  const handleScanDownloadsNow = useCallback(async () => {
+    if (!window.epubPrep) return;
+    setIsLoading(true);
+    try {
+      const result = await window.epubPrep.scanWatchedFolderNow();
+      if (result.books.length === 0 && result.errors.length === 0) {
+        setNotice(
+          settings.watchDownloadsDir
+            ? `No se encontraron archivos .epub en ${settings.watchDownloadsDir}.`
+            : 'Configura una carpeta de Descargas en Ajustes para escanearla.'
+        );
+      } else {
+        setActiveTab('editor');
+        mergeScanResult(result, { source: 'watcher', watchedDir: settings.watchDownloadsDir });
+      }
+    } finally {
+      setIsLoading(false);
     }
-    if (result.errors.length > 0) {
-      setErrors((prev) => [...result.errors, ...prev].slice(0, 20));
+  }, [mergeScanResult, settings.watchDownloadsDir]);
+
+  const handleDeleteCollectionEntry = useCallback(async (id: number) => {
+    if (window.epubPrep) {
+      await window.epubPrep.deleteCollectionEntry(id);
+      const refreshed = await window.epubPrep.listCollectionHistory();
+      setCollectionRecords(refreshed);
+      return;
     }
+    setCollectionRecords((prev) => prev.filter((item) => item.id !== id));
   }, []);
 
   const handleSelectFiles = useCallback(async () => {
@@ -627,6 +759,32 @@ export default function App() {
         for (const id of visibleIds) next.delete(id);
       } else {
         for (const id of visibleIds) next.add(id);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleSelectBlock = useCallback((blockIds: string[]) => {
+    setSelectedIds((prev) => {
+      const allSelected = blockIds.length > 0 && blockIds.every((id) => prev.has(id));
+      const next = new Set(prev);
+      if (allSelected) {
+        for (const id of blockIds) next.delete(id);
+      } else {
+        for (const id of blockIds) next.add(id);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleApproveBlock = useCallback((blockIds: string[], approve: boolean) => {
+    setDraftsById((prev) => {
+      const next = { ...prev };
+      for (const id of blockIds) {
+        const current = next[id];
+        if (current) {
+          next[id] = { ...current, approved: approve };
+        }
       }
       return next;
     });
@@ -864,6 +1022,12 @@ export default function App() {
           return next;
         });
       }
+
+      // Refresh persistent "Mi colección" history immediately after export
+      if (summary.succeeded > 0) {
+        const refreshedHistory = await window.epubPrep.listCollectionHistory();
+        setCollectionRecords(refreshedHistory);
+      }
     } catch (error) {
       const msg =
         error instanceof Error ? error.message : 'Error inesperado al ejecutar el lote de exportación.';
@@ -997,23 +1161,55 @@ export default function App() {
 
       {/* Top Bar */}
       <header className="book-paper sticky top-0 z-30 border-b border-[#DDD4C5] backdrop-blur-sm dark:border-[#332D27]">
-        <div className="mx-auto flex h-16 max-w-[1440px] items-center justify-between gap-8 px-6">
-          <div className="flex items-center gap-2.5 shrink-0">
-            <span className="font-display text-xl font-bold tracking-tight text-[#1E1B18] dark:text-[#F2EDE4] whitespace-nowrap">
-              EpubPrep
-            </span>
-            <span className="font-mono text-[11px] text-[#7D7264] dark:text-[#968D80] tabular-nums">
-              v{appVersion}
-            </span>
+        <div className="mx-auto flex h-16 max-w-[1440px] items-center justify-between gap-6 px-6">
+          <div className="flex items-center gap-6 shrink-0">
+            <div className="flex items-center gap-2.5 shrink-0">
+              <span className="font-display text-xl font-bold tracking-tight text-[#1E1B18] dark:text-[#F2EDE4] whitespace-nowrap">
+                EpubPrep
+              </span>
+              <span className="font-mono text-[11px] text-[#7D7264] dark:text-[#968D80] tabular-nums">
+                v{appVersion}
+              </span>
+            </div>
+
+            <nav aria-label="Navegación principal" className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setActiveTab('editor')}
+                aria-current={activeTab === 'editor' ? 'page' : undefined}
+                className={`relative px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 tabular-nums ${
+                  activeTab === 'editor'
+                    ? 'text-[#1F4E43] dark:text-[#6EC5AD]'
+                    : 'text-[#6B6155] hover:text-[#1E1B18] dark:text-[#A39A8C] dark:hover:text-[#F0EBE1]'
+                }`}
+              >
+                Mesa de edición{books.length > 0 ? ` (${books.length})` : ''}
+                {activeTab === 'editor' && (
+                  <span className="absolute inset-x-3 -bottom-[11px] h-0.5 bg-[#1F4E43] dark:bg-[#6EC5AD]" />
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab('collection')}
+                aria-current={activeTab === 'collection' ? 'page' : undefined}
+                className={`relative px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 tabular-nums ${
+                  activeTab === 'collection'
+                    ? 'text-[#1F4E43] dark:text-[#6EC5AD]'
+                    : 'text-[#6B6155] hover:text-[#1E1B18] dark:text-[#A39A8C] dark:hover:text-[#F0EBE1]'
+                }`}
+              >
+                Mi colección{collectionRecords.length > 0 ? ` (${collectionRecords.length})` : ''}
+                {activeTab === 'collection' && (
+                  <span className="absolute inset-x-3 -bottom-[11px] h-0.5 bg-[#1F4E43] dark:bg-[#6EC5AD]" />
+                )}
+              </button>
+            </nav>
           </div>
 
-          <div className="hidden md:flex items-center gap-2 text-xs text-[#6B6155] dark:text-[#A39A8C] tabular-nums">
-            {stats.total > 0 ? (
+          <div className="hidden xl:flex items-center gap-2 text-xs text-[#6B6155] dark:text-[#A39A8C] tabular-nums">
+            {activeTab === 'editor' && stats.total > 0 ? (
               <>
-                <span>
-                  {stats.total} {stats.total === 1 ? 'libro' : 'libros'}
-                </span>
-                <span aria-hidden="true">·</span>
                 <span>{stats.withCover} con portada</span>
                 <span aria-hidden="true">·</span>
                 <span>{stats.withSeries} en serie</span>
@@ -1026,8 +1222,10 @@ export default function App() {
                   </>
                 )}
               </>
+            ) : settings.watchDownloadsEnabled && settings.watchDownloadsDir ? (
+              <span>Vigilancia de Descargas activa</span>
             ) : (
-              <span>Preparación segura de biblioteca EPUB para Calibre-Web y Kobo</span>
+              <span>Preparación segura de EPUB para Calibre-Web y Kobo</span>
             )}
           </div>
 
@@ -1156,7 +1354,13 @@ export default function App() {
           </div>
         )}
 
-        {books.length === 0 && !isLoading ? (
+        {activeTab === 'collection' ? (
+          <CollectionView
+            records={collectionRecords}
+            onDeleteEntry={handleDeleteCollectionEntry}
+            onGoToEditor={() => setActiveTab('editor')}
+          />
+        ) : books.length === 0 && !isLoading ? (
           <section
             aria-label="Zona de carga de archivos EPUB"
             className="book-paper flex min-h-[520px] flex-col items-center justify-center rounded-xl border border-dashed border-[#C7BCA9] px-8 py-16 text-center transition-colors dark:border-[#433C34]"
@@ -1170,9 +1374,9 @@ export default function App() {
             </h1>
 
             <p className="mt-2.5 max-w-lg text-sm leading-relaxed text-[#635A4F] dark:text-[#A89E90]">
-              EpubPrep leerá los metadatos EPUB 2 y EPUB 3, buscará portadas limpias y sinopsis en
-              español, incrustará los cambios con respaldo previo y enviará los libros verificados
-              a tu NAS.
+              EpubPrep detecta automáticamente tus descargas de EPUB, separa las sagas en bloques
+              ordenados listos para revisión, busca portadas y sinopsis en español y guarda tu
+              historial en Mi colección al enviarlos al NAS.
             </p>
 
             <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
@@ -1193,17 +1397,28 @@ export default function App() {
                 <FolderOpen className="h-4 w-4" />
                 Seleccionar carpeta
               </button>
+
+              {window.epubPrep && settings.watchDownloadsDir && (
+                <button
+                  type="button"
+                  onClick={() => void handleScanDownloadsNow()}
+                  className="inline-flex items-center gap-2 rounded-lg border border-[#1F4E43] bg-[#EAF2EF] px-4 py-2.5 text-sm font-medium text-[#1F4E43] transition-colors hover:bg-[#DCEAE4] dark:border-[#4E9A84] dark:bg-[#1A2D28] dark:text-[#6EC5AD] dark:hover:bg-[#223B34] whitespace-nowrap"
+                >
+                  <Download className="h-4 w-4" />
+                  Escanear Descargas
+                </button>
+              )}
             </div>
 
             <p className="mt-8 text-xs text-[#756A5C] dark:text-[#968D80]">
-              Respaldo local automático · Etiquetas duales EPUB 2 + EPUB 3 · Envío verificado al NAS
+              Detección en Descargas · Bloques automáticos por saga · Respaldo local y envío verificado al NAS
             </p>
           </section>
         ) : (
           <section className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-4">
-              <div className="flex flex-1 flex-wrap items-center gap-3">
-                <div className="relative w-full max-w-sm">
+              <div className="flex flex-1 flex-wrap items-center gap-2.5">
+                <div className="relative w-full max-w-xs">
                   <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#857A6C] dark:text-[#8E8477]" />
                   <input
                     type="search"
@@ -1214,11 +1429,39 @@ export default function App() {
                   />
                 </div>
 
+                {/* Grouped Saga Blocks vs Flat List switch */}
+                <div className="inline-flex rounded-lg border border-[#D4CBB9] bg-[#F2ECE0] p-0.5 dark:border-[#3B342C] dark:bg-[#1B1815]">
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('grouped')}
+                    className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                      viewMode === 'grouped'
+                        ? 'bg-[#FBF8F1] text-[#1F4E43] shadow-xs dark:bg-[#2B2621] dark:text-[#6EC5AD]'
+                        : 'text-[#6B6155] hover:text-[#1E1B18] dark:text-[#A09688] dark:hover:text-[#F0EBE1]'
+                    }`}
+                  >
+                    <Layers className="h-3.5 w-3.5" />
+                    Por sagas
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('flat')}
+                    className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                      viewMode === 'flat'
+                        ? 'bg-[#FBF8F1] text-[#1F4E43] shadow-xs dark:bg-[#2B2621] dark:text-[#6EC5AD]'
+                        : 'text-[#6B6155] hover:text-[#1E1B18] dark:text-[#A09688] dark:hover:text-[#F0EBE1]'
+                    }`}
+                  >
+                    <List className="h-3.5 w-3.5" />
+                    Lista plana
+                  </button>
+                </div>
+
                 <button
                   type="button"
                   onClick={() => void handleNormalizeBooks()}
                   disabled={isNormalizing || isExporting || books.length === 0}
-                  className="inline-flex items-center gap-2 rounded-lg border border-[#1F4E43] bg-[#EAF2EF] px-4 py-2 text-xs font-medium text-[#1F4E43] transition-colors hover:bg-[#DCEAE4] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1F4E43] disabled:opacity-60 dark:border-[#4E9A84] dark:bg-[#1A2D28] dark:text-[#6EC5AD] dark:hover:bg-[#223B34] whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-2 rounded-lg border border-[#1F4E43] bg-[#EAF2EF] px-3.5 py-2 text-xs font-medium text-[#1F4E43] transition-colors hover:bg-[#DCEAE4] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1F4E43] disabled:opacity-60 dark:border-[#4E9A84] dark:bg-[#1A2D28] dark:text-[#6EC5AD] dark:hover:bg-[#223B34] whitespace-nowrap shrink-0"
                 >
                   {isNormalizing ? (
                     <Loader2 className="h-4 w-4 animate-spin" />
@@ -1232,7 +1475,7 @@ export default function App() {
                   type="button"
                   onClick={handleOpenExportModal}
                   disabled={isNormalizing || isExporting || exportTargetBooks.list.length === 0}
-                  className="inline-flex items-center gap-2 rounded-lg bg-[#1F4E43] px-4 py-2 text-xs font-medium text-[#FAF7F0] transition-colors hover:bg-[#173D34] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1F4E43] disabled:opacity-50 dark:bg-[#2A6859] dark:text-[#F6F2EA] dark:hover:bg-[#337B6A] whitespace-nowrap shrink-0 tabular-nums"
+                  className="inline-flex items-center gap-2 rounded-lg bg-[#1F4E43] px-3.5 py-2 text-xs font-medium text-[#FAF7F0] transition-colors hover:bg-[#173D34] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1F4E43] disabled:opacity-50 dark:bg-[#2A6859] dark:text-[#F6F2EA] dark:hover:bg-[#337B6A] whitespace-nowrap shrink-0 tabular-nums"
                 >
                   <HardDriveUpload className="h-4 w-4" />
                   {exportTargetBooks.list.length > 0
@@ -1243,8 +1486,22 @@ export default function App() {
                 </button>
               </div>
 
-              <div className="flex items-center gap-4 text-xs text-[#6B6155] dark:text-[#A39A8C]">
-                <span className="tabular-nums">
+              <div className="flex items-center gap-3 text-xs text-[#6B6155] dark:text-[#A39A8C]">
+                {window.epubPrep && settings.watchDownloadsDir && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void handleScanDownloadsNow()}
+                      disabled={isLoading || isNormalizing || isExporting}
+                      className="inline-flex items-center gap-1 font-medium text-[#1F4E43] hover:underline disabled:opacity-50 dark:text-[#6EC5AD] whitespace-nowrap"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      Escanear Descargas
+                    </button>
+                    <span aria-hidden="true">·</span>
+                  </>
+                )}
+                <span className="tabular-nums whitespace-nowrap">
                   Mostrando {filteredBooks.length} de {books.length}
                 </span>
                 <span aria-hidden="true">·</span>
@@ -1268,8 +1525,11 @@ export default function App() {
               canonicalSeries={canonicalSeries}
               isLoading={isLoading}
               isNormalizing={isNormalizing}
+              viewMode={viewMode}
               onToggleSelect={handleToggleSelect}
               onToggleSelectAllVisible={handleToggleSelectAllVisible}
+              onSelectBlock={handleSelectBlock}
+              onApproveBlock={handleApproveBlock}
               onClearSelection={handleClearSelection}
               onUpdateField={handleUpdateField}
               onAcceptSuggestion={handleAcceptSuggestion}

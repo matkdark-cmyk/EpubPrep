@@ -125,6 +125,9 @@ test('ciclo completo: respalda, inyecta EPUB 2 + EPUB 3 sin duplicados, optimiza
       renameTemplate: '{author} - {series_part}{title}.epub',
       preferredLanguage: 'es',
       theme: 'light',
+      watchDownloadsEnabled: false,
+      watchDownloadsDir: '',
+      autoNormalizeDetected: false,
     };
 
     const stages: string[] = [];
@@ -250,6 +253,9 @@ test('modo move elimina el origen solo tras respaldar y verificar destino, y la 
           renameTemplate: '{author} - {series_part}{title}.epub',
           preferredLanguage: 'es',
           theme: 'light',
+          watchDownloadsEnabled: false,
+          watchDownloadsDir: '',
+          autoNormalizeDetected: false,
         },
         onProgress: (ev) => events.push(ev),
       }

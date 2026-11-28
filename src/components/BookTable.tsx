@@ -5,6 +5,7 @@ import {
   BookOpen,
   Check,
   CheckCheck,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   GripVertical,
@@ -20,6 +21,7 @@ import {
   isFieldModified,
   type SequenceSortMode,
 } from '../lib/reviewHelpers.ts';
+import { groupAndOrderBooks, type BookBlock } from '../lib/seriesGrouping.ts';
 import type {
   BookDraft,
   BookNormalizationProposal,
@@ -39,8 +41,11 @@ interface BookTableProps {
   canonicalSeries: CanonicalAlias[];
   isLoading: boolean;
   isNormalizing: boolean;
+  viewMode: 'grouped' | 'flat';
   onToggleSelect: (id: string) => void;
   onToggleSelectAllVisible: (visibleIds: string[]) => void;
+  onSelectBlock: (blockIds: string[]) => void;
+  onApproveBlock: (blockIds: string[], approve: boolean) => void;
   onClearSelection: () => void;
   onUpdateField: (bookId: string, field: ProposalFieldName, value: string) => void;
   onAcceptSuggestion: (bookId: string, suggestion: FieldSuggestion) => void;
@@ -229,8 +234,11 @@ export function BookTable({
   canonicalSeries,
   isLoading,
   isNormalizing,
+  viewMode,
   onToggleSelect,
   onToggleSelectAllVisible,
+  onSelectBlock,
+  onApproveBlock,
   onClearSelection,
   onUpdateField,
   onAcceptSuggestion,
@@ -302,6 +310,11 @@ export function BookTable({
     }
     return false;
   }, [draftsById, proposalsById, selectedIds]);
+
+  const groupedBlocks: BookBlock[] = useMemo(() => {
+    if (viewMode !== 'grouped') return [];
+    return groupAndOrderBooks(books, draftsById, proposalsById);
+  }, [books, draftsById, proposalsById, viewMode]);
 
   const toggleExpand = (id: string) => {
     setExpandedIds((prev) => {
@@ -509,54 +522,148 @@ export function BookTable({
         </div>
       )}
 
-      {/* Main Editable Spreadsheet Table */}
-      <div className="book-paper overflow-hidden rounded-lg border border-[#DDD4C5] dark:border-[#332D27]">
-        <div className="overflow-x-auto">
-          <table className="w-full border-collapse text-left text-sm">
-            <thead>
-              <tr className="border-b border-[#DDD4C5] bg-[#F2ECE0]/80 text-xs font-medium text-[#6B6155] dark:border-[#332D27] dark:bg-[#25211D]/80 dark:text-[#A59C8E]">
-                <th scope="col" className="w-16 py-3 pl-3 pr-1">
-                  <div className="flex items-center gap-2">
-                    <input
-                      ref={selectAllRef}
-                      type="checkbox"
-                      checked={allVisibleSelected}
-                      onChange={() => onToggleSelectAllVisible(visibleIds)}
-                      aria-label="Seleccionar todos los libros visibles"
-                      className="h-4 w-4 cursor-pointer accent-[#1F4E43]"
-                    />
+      {/* Helper to render a table block (either a saga block or the flat list) */}
+      {(() => {
+        const renderTableForList = (
+          list: EpubBook[],
+          block?: BookBlock
+        ) => {
+          const blockIds = list.map((b) => b.id);
+          const allBlockSelected =
+            blockIds.length > 0 && blockIds.every((id) => selectedIds.has(id));
+
+          return (
+            <div
+              key={block ? block.id : 'flat-table'}
+              className="book-paper overflow-hidden rounded-lg border border-[#DDD4C5] dark:border-[#332D27]"
+            >
+              {block && (
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#DDD4C5] bg-[#EFE8DA]/90 px-4 py-3 dark:border-[#332D27] dark:bg-[#231F1B]/90">
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+                      <h2 className="font-display text-base font-semibold text-[#1E1B18] dark:text-[#F2EDE4]">
+                        {block.title}
+                      </h2>
+                      <span className="text-xs text-[#6B6155] dark:text-[#A39A8C] tabular-nums">
+                        {block.books.length}{' '}
+                        {block.books.length === 1
+                          ? block.kind === 'saga'
+                            ? 'tomo'
+                            : 'libro'
+                          : block.kind === 'saga'
+                            ? 'tomos'
+                            : 'libros'}
+                      </span>
+                      {block.authors.length > 0 && (
+                        <>
+                          <span aria-hidden="true" className="text-[#B5AA9A] dark:text-[#574F46]">
+                            ·
+                          </span>
+                          <span className="truncate text-xs text-[#5C5347] dark:text-[#BEB5A7]">
+                            {block.authors.slice(0, 2).join(', ')}
+                            {block.authors.length > 2 ? ` y ${block.authors.length - 2} más` : ''}
+                          </span>
+                        </>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
+                      <span className="inline-flex items-center gap-1.5 font-medium text-[#1F4E43] dark:text-[#6EC5AD]">
+                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                        {block.autoOrderedLabel}
+                      </span>
+                      {block.approvedCount > 0 && (
+                        <>
+                          <span aria-hidden="true" className="text-[#B5AA9A] dark:text-[#574F46]">
+                            ·
+                          </span>
+                          <span className="tabular-nums text-[#5C5347] dark:text-[#BEB5A7]">
+                            {block.approvedCount} de {block.books.length} aprobados
+                          </span>
+                        </>
+                      )}
+                    </div>
                   </div>
-                </th>
-                <th scope="col" className="w-48 px-2 py-3 whitespace-nowrap">
-                  Portada
-                </th>
-                <th scope="col" className="min-w-[230px] px-2 py-3 whitespace-nowrap">
-                  Título
-                </th>
-                <th scope="col" className="min-w-[175px] px-2 py-3 whitespace-nowrap">
-                  Autor
-                </th>
-                <th scope="col" className="min-w-[175px] px-2 py-3 whitespace-nowrap">
-                  Serie
-                </th>
-                <th scope="col" className="w-24 px-2 py-3 text-right whitespace-nowrap">
-                  Índice
-                </th>
-                <th scope="col" className="w-20 px-2 py-3 whitespace-nowrap">
-                  Idioma
-                </th>
-                <th scope="col" className="min-w-[170px] px-2 py-3 whitespace-nowrap">
-                  Archivo origen
-                </th>
-                <th scope="col" className="w-28 py-3 pl-2 pr-3 text-right whitespace-nowrap">
-                  Revisión
-                </th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[#E7DFD2] dark:divide-[#2C2722]">
-              {books.map((book, rowIndex) => {
-                const draft = draftsById[book.id];
-                if (!draft) return null;
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => onSelectBlock(blockIds)}
+                      className="rounded-md border border-[#CFC5B4] bg-[#F6F1E7] px-2.5 py-1.5 text-xs font-medium text-[#2E2924] transition-colors hover:bg-[#ECE4D5] dark:border-[#3E372F] dark:bg-[#27231E] dark:text-[#E5DFD3] dark:hover:bg-[#322D27] whitespace-nowrap"
+                    >
+                      {allBlockSelected ? 'Deseleccionar bloque' : 'Seleccionar bloque'}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => onApproveBlock(blockIds, !block.allApproved)}
+                      className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                        block.allApproved
+                          ? 'border-[#1F4E43] bg-[#1F4E43] text-[#FAF7F0] dark:border-[#2A6859] dark:bg-[#2A6859]'
+                          : 'border-[#1F4E43] bg-[#EAF2EF] text-[#1F4E43] hover:bg-[#DCEAE4] dark:border-[#4E9A84] dark:bg-[#1A2D28] dark:text-[#6EC5AD] dark:hover:bg-[#223B34]'
+                      }`}
+                    >
+                      <CheckCheck className="h-3.5 w-3.5" />
+                      {block.allApproved ? 'Bloque aprobado' : 'Aprobar bloque'}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div className="overflow-x-auto">
+                <table className="w-full border-collapse text-left text-sm">
+                  <thead>
+                    <tr className="border-b border-[#DDD4C5] bg-[#F2ECE0]/80 text-xs font-medium text-[#6B6155] dark:border-[#332D27] dark:bg-[#25211D]/80 dark:text-[#A59C8E]">
+                      <th scope="col" className="w-14 py-2.5 pl-3 pr-1">
+                        <div className="flex items-center gap-2">
+                          <input
+                            ref={block ? undefined : selectAllRef}
+                            type="checkbox"
+                            checked={block ? allBlockSelected : allVisibleSelected}
+                            onChange={() =>
+                              block
+                                ? onSelectBlock(blockIds)
+                                : onToggleSelectAllVisible(visibleIds)
+                            }
+                            aria-label={
+                              block
+                                ? `Seleccionar todos los libros del bloque ${block.title}`
+                                : 'Seleccionar todos los libros visibles'
+                            }
+                            className="h-4 w-4 cursor-pointer accent-[#1F4E43]"
+                          />
+                        </div>
+                      </th>
+                      <th scope="col" className="w-44 px-2 py-2.5 whitespace-nowrap">
+                        Portada
+                      </th>
+                      <th scope="col" className="min-w-[180px] px-2 py-2.5 whitespace-nowrap">
+                        Título
+                      </th>
+                      <th scope="col" className="min-w-[140px] px-2 py-2.5 whitespace-nowrap">
+                        Autor
+                      </th>
+                      <th scope="col" className="min-w-[140px] px-2 py-2.5 whitespace-nowrap">
+                        Serie
+                      </th>
+                      <th scope="col" className="w-16 px-2 py-2.5 text-right whitespace-nowrap">
+                        Índice
+                      </th>
+                      <th scope="col" className="w-16 px-2 py-2.5 whitespace-nowrap">
+                        Idioma
+                      </th>
+                      <th scope="col" className="min-w-[145px] px-2 py-2.5 whitespace-nowrap">
+                        Archivo origen
+                      </th>
+                      <th scope="col" className="w-28 py-2.5 pl-2 pr-3 text-right whitespace-nowrap">
+                        Revisión
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#E7DFD2] dark:divide-[#2C2722]">
+                    {list.map((book, rowIndex) => {
+                      const draft = draftsById[book.id];
+                      if (!draft) return null;
 
                 const isExpanded = expandedIds.has(book.id);
                 const isSelected = selectedIds.has(book.id);
@@ -766,12 +873,12 @@ export function BookTable({
                       {/* Source File */}
                       <td className="px-2 py-3 align-top">
                         <p
-                          className="max-w-[200px] truncate pt-1 text-xs font-medium text-[#38312A] dark:text-[#D5CEC2]"
+                          className="max-w-[165px] truncate pt-1 text-xs font-medium text-[#38312A] dark:text-[#D5CEC2]"
                           title={book.filePath}
                         >
                           {book.fileName}
                         </p>
-                        <p className="mt-0.5 font-mono text-[11px] tabular-nums text-[#756A5C] dark:text-[#9E9588]">
+                        <p className="mt-0.5 font-mono text-[11px] tabular-nums text-[#756A5C] dark:text-[#9E9588] whitespace-nowrap">
                           {formatFileSize(book.fileSizeBytes)} · EPUB {book.epubVersion}
                         </p>
                         {modifiedCount > 0 && (
@@ -814,7 +921,7 @@ export function BookTable({
                               type="button"
                               disabled={rowIndex === 0}
                               onClick={() => {
-                                if (rowIndex > 0) onReorderBooks(book.id, books[rowIndex - 1].id);
+                                if (rowIndex > 0) onReorderBooks(book.id, list[rowIndex - 1].id);
                               }}
                               title="Subir una posición"
                               aria-label="Subir libro"
@@ -824,10 +931,10 @@ export function BookTable({
                             </button>
                             <button
                               type="button"
-                              disabled={rowIndex === books.length - 1}
+                              disabled={rowIndex === list.length - 1}
                               onClick={() => {
-                                if (rowIndex < books.length - 1) {
-                                  onReorderBooks(book.id, books[rowIndex + 1].id);
+                                if (rowIndex < list.length - 1) {
+                                  onReorderBooks(book.id, list[rowIndex + 1].id);
                                 }
                               }}
                               title="Bajar una posición"
@@ -1013,22 +1120,37 @@ export function BookTable({
                   </Fragment>
                 );
               })}
-            </tbody>
-          </table>
-        </div>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          );
+        };
 
-        {books.length === 0 && !isLoading && (
-          <div className="flex flex-col items-center justify-center py-12 text-center">
-            <BookOpen className="h-8 w-8 text-[#9E9281] dark:text-[#665D53]" />
-            <p className="mt-3 text-sm font-medium text-[#38312A] dark:text-[#D5CEC2]">
-              Ningún libro coincide con el filtro actual
-            </p>
-            <p className="mt-1 text-xs text-[#756A5C] dark:text-[#9E9588]">
-              Prueba con otro término de título, autor, serie o nombre de archivo.
-            </p>
-          </div>
-        )}
-      </div>
+        if (books.length === 0 && !isLoading) {
+          return (
+            <div className="book-paper flex flex-col items-center justify-center rounded-lg border border-[#DDD4C5] py-12 text-center dark:border-[#332D27]">
+              <BookOpen className="h-8 w-8 text-[#9E9281] dark:text-[#665D53]" />
+              <p className="mt-3 text-sm font-medium text-[#38312A] dark:text-[#D5CEC2]">
+                Ningún libro coincide con el filtro actual
+              </p>
+              <p className="mt-1 text-xs text-[#756A5C] dark:text-[#9E9588]">
+                Prueba con otro término de título, autor, serie o nombre de archivo.
+              </p>
+            </div>
+          );
+        }
+
+        if (viewMode === 'grouped') {
+          return (
+            <div className="space-y-4">
+              {groupedBlocks.map((block) => renderTableForList(block.books, block))}
+            </div>
+          );
+        }
+
+        return renderTableForList(books);
+      })()}
     </div>
   );
 }
