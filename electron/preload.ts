@@ -1,0 +1,71 @@
+import { contextBridge, ipcRenderer, webUtils } from 'electron';
+import type {
+  AppSettings,
+  BookNormalizationProposal,
+  CanonicalAlias,
+  DirectoryAccessResult,
+  EpubBook,
+  EpubPrepApi,
+  ExportBatchSummary,
+  ExportBookRequest,
+  ExportProgressEvent,
+  ScanResult,
+  SelectedCoverDraft,
+} from '../src/types/epub.ts';
+
+const epubPrepApi: EpubPrepApi = {
+  isElectron: true,
+  selectFiles: (): Promise<ScanResult> => ipcRenderer.invoke('epub:select-files'),
+  selectFolder: (): Promise<ScanResult> => ipcRenderer.invoke('epub:select-folder'),
+  scanPaths: (paths: string[]): Promise<ScanResult> => {
+    const safePaths = Array.isArray(paths)
+      ? paths.filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+      : [];
+    return ipcRenderer.invoke('epub:scan-paths', safePaths);
+  },
+  getPathForFile: (file: File): string => {
+    try {
+      return webUtils.getPathForFile(file);
+    } catch {
+      return '';
+    }
+  },
+  getSettings: (): Promise<AppSettings> => ipcRenderer.invoke('db:get-settings'),
+  saveSettings: (partial: Partial<AppSettings>): Promise<AppSettings> =>
+    ipcRenderer.invoke('db:save-settings', partial),
+  listCanonicalAuthors: (): Promise<CanonicalAlias[]> =>
+    ipcRenderer.invoke('db:list-canonical-authors'),
+  upsertCanonicalAuthor: (variant: string, canonical: string): Promise<CanonicalAlias> =>
+    ipcRenderer.invoke('db:upsert-canonical-author', { variant, canonical }),
+  deleteCanonicalAuthor: (id: number): Promise<boolean> =>
+    ipcRenderer.invoke('db:delete-canonical-author', id),
+  listCanonicalSeries: (): Promise<CanonicalAlias[]> =>
+    ipcRenderer.invoke('db:list-canonical-series'),
+  upsertCanonicalSeries: (variant: string, canonical: string): Promise<CanonicalAlias> =>
+    ipcRenderer.invoke('db:upsert-canonical-series', { variant, canonical }),
+  deleteCanonicalSeries: (id: number): Promise<boolean> =>
+    ipcRenderer.invoke('db:delete-canonical-series', id),
+  normalizeBooks: (books: EpubBook[]): Promise<BookNormalizationProposal[]> =>
+    ipcRenderer.invoke('normalizer:run', books),
+  testDirectoryAccess: (dirPath: string): Promise<DirectoryAccessResult> =>
+    ipcRenderer.invoke('fs:test-directory', dirPath),
+  selectDirectoryDialog: (title?: string): Promise<string | null> =>
+    ipcRenderer.invoke('fs:select-directory', title),
+  pickLocalCoverImage: (): Promise<SelectedCoverDraft | null> =>
+    ipcRenderer.invoke('cover:pick-local'),
+  readLocalCoverImage: (filePath: string): Promise<SelectedCoverDraft> =>
+    ipcRenderer.invoke('cover:read-local', filePath),
+  exportBooks: (items: ExportBookRequest[]): Promise<ExportBatchSummary> =>
+    ipcRenderer.invoke('epub:export-batch', items),
+  onExportProgress: (listener: (event: ExportProgressEvent) => void): (() => void) => {
+    const handler = (_ipcEvent: Electron.IpcRendererEvent, payload: ExportProgressEvent) => {
+      listener(payload);
+    };
+    ipcRenderer.on('epub:export-progress', handler);
+    return () => {
+      ipcRenderer.removeListener('epub:export-progress', handler);
+    };
+  },
+};
+
+contextBridge.exposeInMainWorld('epubPrep', epubPrepApi);

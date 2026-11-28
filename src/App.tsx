@@ -1,0 +1,1123 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  FilePlus2,
+  FolderOpen,
+  HardDriveUpload,
+  Info,
+  Loader2,
+  Moon,
+  ScanSearch,
+  Search,
+  Settings,
+  Sun,
+  Upload,
+  X,
+} from 'lucide-react';
+import { BookTable } from './components/BookTable.tsx';
+import { CoverPicker } from './components/CoverPicker.tsx';
+import { ExportModal } from './components/ExportModal.tsx';
+import { SettingsModal } from './components/SettingsModal.tsx';
+import { readBrowserEpubFiles } from './lib/browserEpubReader.ts';
+import {
+  acceptAllProposalsForBook,
+  acceptProposalField,
+  applyBulkAuthorAndSeries,
+  applySelectedCover,
+  assignSequentialSeriesIndices,
+  createInitialDraft,
+  reorderBooksList,
+  revertFieldToOriginal,
+  type SequenceSortMode,
+} from './lib/reviewHelpers.ts';
+import type {
+  AppSettings,
+  BookDraft,
+  BookNormalizationProposal,
+  CanonicalAlias,
+  EpubBook,
+  EpubReadError,
+  ExportBatchSummary,
+  ExportBookRequest,
+  ExportProgressEvent,
+  FieldSuggestion,
+  ProposalFieldName,
+  ScanResult,
+  SelectedCoverDraft,
+} from './types/epub.ts';
+
+type ThemeMode = 'light' | 'dark';
+
+const DEFAULT_BROWSER_SETTINGS: AppSettings = {
+  nasIngestPath: '\\\\192.168.31.13\\docker\\calibre-web-automated\\ingest',
+  backupDir: '',
+  transferMode: 'copy',
+  renameTemplate: '{author} - {series_part}{title}.epub',
+  preferredLanguage: 'es',
+  theme: 'light',
+};
+
+function getInitialTheme(): ThemeMode {
+  try {
+    const saved = window.localStorage.getItem('epubprep-theme');
+    if (saved === 'light' || saved === 'dark') return saved;
+  } catch {
+    // Ignore storage access errors
+  }
+  if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches) {
+    return 'dark';
+  }
+  return 'light';
+}
+
+function loadBrowserSettings(): AppSettings {
+  try {
+    const raw = window.localStorage.getItem('epubprep-settings');
+    if (raw) {
+      return { ...DEFAULT_BROWSER_SETTINGS, ...(JSON.parse(raw) as Partial<AppSettings>) };
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return { ...DEFAULT_BROWSER_SETTINGS, theme: getInitialTheme() };
+}
+
+export default function App() {
+  const [settings, setSettings] = useState<AppSettings>(loadBrowserSettings);
+  const [canonicalAuthors, setCanonicalAuthors] = useState<CanonicalAlias[]>([]);
+  const [canonicalSeries, setCanonicalSeries] = useState<CanonicalAlias[]>([]);
+
+  const [books, setBooks] = useState<EpubBook[]>([]);
+  const [draftsById, setDraftsById] = useState<Record<string, BookDraft>>({});
+  const [proposalsById, setProposalsById] = useState<Record<string, BookNormalizationProposal>>({});
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+
+  const [coverPickerBookId, setCoverPickerBookId] = useState<string | null>(null);
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+
+  // Step 4: Export modal & live batch progress state
+  const [exportItems, setExportItems] = useState<ExportBookRequest[] | null>(null);
+  const [isExporting, setIsExporting] = useState(false);
+  const [exportProgressById, setExportProgressById] = useState<Record<string, ExportProgressEvent>>({});
+  const [exportSummary, setExportSummary] = useState<ExportBatchSummary | null>(null);
+
+  const [errors, setErrors] = useState<EpubReadError[]>([]);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [isLoading, setIsLoading] = useState(false);
+  const [isNormalizing, setIsNormalizing] = useState(false);
+  const [isDragActive, setIsDragActive] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+
+  const dragCounterRef = useRef(0);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
+
+  const theme = settings.theme;
+
+  useEffect(() => {
+    if (!window.epubPrep) return;
+    let active = true;
+    void Promise.all([
+      window.epubPrep.getSettings(),
+      window.epubPrep.listCanonicalAuthors(),
+      window.epubPrep.listCanonicalSeries(),
+    ])
+      .then(([savedSettings, authors, series]) => {
+        if (!active) return;
+        setSettings(savedSettings);
+        setCanonicalAuthors(authors);
+        setCanonicalSeries(series);
+      })
+      .catch(() => {
+        // Keep defaults cleanly
+      });
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Subscribe to real-time export progress events from Electron main process
+  useEffect(() => {
+    if (!window.epubPrep) return;
+    const unsubscribe = window.epubPrep.onExportProgress((progress) => {
+      setExportProgressById((prev) => ({
+        ...prev,
+        [progress.bookId]: progress,
+      }));
+    });
+    return unsubscribe;
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', theme === 'dark');
+    try {
+      window.localStorage.setItem('epubprep-theme', theme);
+    } catch {
+      // Ignore storage access errors
+    }
+  }, [theme]);
+
+  const handleSaveSettings = useCallback(async (partial: Partial<AppSettings>): Promise<AppSettings> => {
+    if (window.epubPrep) {
+      const updated = await window.epubPrep.saveSettings(partial);
+      setSettings(updated);
+      return updated;
+    }
+    let nextSettings: AppSettings = DEFAULT_BROWSER_SETTINGS;
+    setSettings((prev) => {
+      nextSettings = { ...prev, ...partial };
+      try {
+        window.localStorage.setItem('epubprep-settings', JSON.stringify(nextSettings));
+      } catch {
+        // Ignore storage errors
+      }
+      return nextSettings;
+    });
+    return nextSettings;
+  }, []);
+
+  const handleToggleTheme = useCallback(() => {
+    const nextTheme: ThemeMode = theme === 'dark' ? 'light' : 'dark';
+    void handleSaveSettings({ theme: nextTheme });
+  }, [handleSaveSettings, theme]);
+
+  const handleUpsertAuthorAlias = useCallback(async (variant: string, canonical: string) => {
+    if (window.epubPrep) {
+      await window.epubPrep.upsertCanonicalAuthor(variant, canonical);
+      const refreshed = await window.epubPrep.listCanonicalAuthors();
+      setCanonicalAuthors(refreshed);
+      return;
+    }
+    setCanonicalAuthors((prev) => {
+      const key = variant.trim().toLowerCase();
+      const filtered = prev.filter((item) => item.variantKey !== key);
+      return [
+        ...filtered,
+        {
+          id: Date.now(),
+          variant: variant.trim(),
+          variantKey: key,
+          canonical: canonical.trim(),
+          updatedAt: new Date().toISOString(),
+        },
+      ];
+    });
+  }, []);
+
+  const handleDeleteAuthorAlias = useCallback(async (id: number) => {
+    if (window.epubPrep) {
+      await window.epubPrep.deleteCanonicalAuthor(id);
+      const refreshed = await window.epubPrep.listCanonicalAuthors();
+      setCanonicalAuthors(refreshed);
+      return;
+    }
+    setCanonicalAuthors((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const handleUpsertSeriesAlias = useCallback(async (variant: string, canonical: string) => {
+    if (window.epubPrep) {
+      await window.epubPrep.upsertCanonicalSeries(variant, canonical);
+      const refreshed = await window.epubPrep.listCanonicalSeries();
+      setCanonicalSeries(refreshed);
+      return;
+    }
+    setCanonicalSeries((prev) => {
+      const key = variant.trim().toLowerCase();
+      const filtered = prev.filter((item) => item.variantKey !== key);
+      return [
+        ...filtered,
+        {
+          id: Date.now(),
+          variant: variant.trim(),
+          variantKey: key,
+          canonical: canonical.trim(),
+          updatedAt: new Date().toISOString(),
+        },
+      ];
+    });
+  }, []);
+
+  const handleDeleteSeriesAlias = useCallback(async (id: number) => {
+    if (window.epubPrep) {
+      await window.epubPrep.deleteCanonicalSeries(id);
+      const refreshed = await window.epubPrep.listCanonicalSeries();
+      setCanonicalSeries(refreshed);
+      return;
+    }
+    setCanonicalSeries((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const mergeScanResult = useCallback((result: ScanResult) => {
+    if (result.books.length > 0) {
+      setBooks((prev) => {
+        const byPath = new Map<string, EpubBook>();
+        for (const item of prev) byPath.set(item.filePath, item);
+        for (const item of result.books) byPath.set(item.filePath, item);
+        return Array.from(byPath.values());
+      });
+      setDraftsById((prev) => {
+        const next = { ...prev };
+        for (const book of result.books) {
+          if (!next[book.id]) {
+            next[book.id] = createInitialDraft(book);
+          }
+        }
+        return next;
+      });
+    }
+    if (result.errors.length > 0) {
+      setErrors((prev) => [...result.errors, ...prev].slice(0, 20));
+    }
+  }, []);
+
+  const handleSelectFiles = useCallback(async () => {
+    if (window.epubPrep) {
+      setIsLoading(true);
+      try {
+        const result = await window.epubPrep.selectFiles();
+        mergeScanResult(result);
+      } finally {
+        setIsLoading(false);
+      }
+      return;
+    }
+    fileInputRef.current?.click();
+  }, [mergeScanResult]);
+
+  const handleSelectFolder = useCallback(async () => {
+    if (window.epubPrep) {
+      setIsLoading(true);
+      try {
+        const result = await window.epubPrep.selectFolder();
+        mergeScanResult(result);
+      } finally {
+        setIsLoading(false);
+      }
+      return;
+    }
+    folderInputRef.current?.click();
+  }, [mergeScanResult]);
+
+  const handleBrowserFileInput = useCallback(
+    async (fileList: FileList | null) => {
+      if (!fileList || fileList.length === 0) return;
+      setIsLoading(true);
+      try {
+        const result = await readBrowserEpubFiles(Array.from(fileList));
+        mergeScanResult(result);
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    [mergeScanResult]
+  );
+
+  const handleDroppedFiles = useCallback(
+    async (fileList: FileList) => {
+      const files = Array.from(fileList);
+      if (files.length === 0) return;
+
+      setIsLoading(true);
+      try {
+        if (window.epubPrep) {
+          const paths = files
+            .map((file) => window.epubPrep!.getPathForFile(file))
+            .filter((p) => p.length > 0);
+          if (paths.length > 0) {
+            const result = await window.epubPrep.scanPaths(paths);
+            mergeScanResult(result);
+          }
+        } else {
+          const result = await readBrowserEpubFiles(files);
+          mergeScanResult(result);
+        }
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    [mergeScanResult]
+  );
+
+  const handleNormalizeBooks = useCallback(async () => {
+    if (books.length === 0) return;
+
+    if (!window.epubPrep) {
+      setNotice(
+        'Las consultas paralelas a Apple Books, Google Books, Open Library y el diccionario SQLite se ejecutan exclusivamente desde el proceso principal de Electron en escritorio.'
+      );
+      return;
+    }
+
+    setNotice(null);
+    setIsNormalizing(true);
+    try {
+      const proposals = await window.epubPrep.normalizeBooks(books);
+      const nextMap: Record<string, BookNormalizationProposal> = {};
+      for (const prop of proposals) {
+        nextMap[prop.bookId] = prop;
+      }
+      setProposalsById(nextMap);
+
+      const totalSuggestions = proposals.reduce((acc, p) => acc + p.suggestions.length, 0);
+      const totalCovers = proposals.reduce((acc, p) => acc + p.coverCandidates.length, 0);
+      setNotice(
+        `Análisis completado en ${proposals.length} ${proposals.length === 1 ? 'libro' : 'libros'}: ${totalSuggestions} ${totalSuggestions === 1 ? 'sugerencia' : 'sugerencias'} y ${totalCovers} ${totalCovers === 1 ? 'portada candidata' : 'portadas candidatas'}.`
+      );
+    } catch (error) {
+      setErrors((prev) => [
+        {
+          filePath: 'normalizer',
+          fileName: 'Buscar y normalizar',
+          message:
+            error instanceof Error ? error.message : 'No se pudo completar la normalización.',
+        },
+        ...prev,
+      ]);
+    } finally {
+      setIsNormalizing(false);
+    }
+  }, [books]);
+
+  // Global drag & drop listener (disabled while modals are open)
+  useEffect(() => {
+    if (coverPickerBookId || isSettingsOpen || exportItems) return;
+
+    const onDragEnter = (event: DragEvent) => {
+      if (!event.dataTransfer?.types?.includes('Files')) return;
+      event.preventDefault();
+      dragCounterRef.current += 1;
+      setIsDragActive(true);
+    };
+
+    const onDragOver = (event: DragEvent) => {
+      if (!event.dataTransfer?.types?.includes('Files')) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = 'copy';
+    };
+
+    const onDragLeave = (event: DragEvent) => {
+      if (!event.dataTransfer?.types?.includes('Files')) return;
+      event.preventDefault();
+      dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
+      if (dragCounterRef.current === 0) {
+        setIsDragActive(false);
+      }
+    };
+
+    const onDrop = (event: DragEvent) => {
+      if (!event.dataTransfer?.types?.includes('Files')) return;
+      event.preventDefault();
+      dragCounterRef.current = 0;
+      setIsDragActive(false);
+      if (event.dataTransfer?.files && event.dataTransfer.files.length > 0) {
+        void handleDroppedFiles(event.dataTransfer.files);
+      }
+    };
+
+    window.addEventListener('dragenter', onDragEnter);
+    window.addEventListener('dragover', onDragOver);
+    window.addEventListener('dragleave', onDragLeave);
+    window.addEventListener('drop', onDrop);
+
+    return () => {
+      window.removeEventListener('dragenter', onDragEnter);
+      window.removeEventListener('dragover', onDragOver);
+      window.removeEventListener('dragleave', onDragLeave);
+      window.removeEventListener('drop', onDrop);
+    };
+  }, [coverPickerBookId, exportItems, handleDroppedFiles, isSettingsOpen]);
+
+  // Step 3: Interactive Review Handlers
+  const handleToggleSelect = useCallback((id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+
+  const handleToggleSelectAllVisible = useCallback((visibleIds: string[]) => {
+    setSelectedIds((prev) => {
+      const allSelected = visibleIds.length > 0 && visibleIds.every((id) => prev.has(id));
+      const next = new Set(prev);
+      if (allSelected) {
+        for (const id of visibleIds) next.delete(id);
+      } else {
+        for (const id of visibleIds) next.add(id);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleClearSelection = useCallback(() => {
+    setSelectedIds(new Set());
+  }, []);
+
+  const handleUpdateField = useCallback(
+    (bookId: string, field: ProposalFieldName, value: string) => {
+      setDraftsById((prev) => {
+        const current = prev[bookId];
+        if (!current) return prev;
+        return {
+          ...prev,
+          [bookId]: { ...current, [field]: value },
+        };
+      });
+    },
+    []
+  );
+
+  const handleAcceptSuggestion = useCallback((bookId: string, suggestion: FieldSuggestion) => {
+    setDraftsById((prev) => {
+      const current = prev[bookId];
+      if (!current) return prev;
+      return {
+        ...prev,
+        [bookId]: acceptProposalField(current, suggestion),
+      };
+    });
+  }, []);
+
+  const handleAcceptAllSuggestionsForBook = useCallback(
+    (bookId: string) => {
+      const proposal = proposalsById[bookId];
+      if (!proposal) return;
+      setDraftsById((prev) => {
+        const current = prev[bookId];
+        if (!current) return prev;
+        return {
+          ...prev,
+          [bookId]: acceptAllProposalsForBook(current, proposal),
+        };
+      });
+    },
+    [proposalsById]
+  );
+
+  const handleAcceptAllSuggestionsForSelected = useCallback(() => {
+    setDraftsById((prev) => {
+      const next = { ...prev };
+      for (const id of selectedIds) {
+        const proposal = proposalsById[id];
+        const current = next[id];
+        if (proposal && current) {
+          next[id] = acceptAllProposalsForBook(current, proposal);
+        }
+      }
+      return next;
+    });
+  }, [proposalsById, selectedIds]);
+
+  const handleRevertField = useCallback(
+    (bookId: string, field: ProposalFieldName) => {
+      const book = books.find((b) => b.id === bookId);
+      if (!book) return;
+      setDraftsById((prev) => {
+        const current = prev[bookId];
+        if (!current) return prev;
+        return {
+          ...prev,
+          [bookId]: revertFieldToOriginal(book, current, field),
+        };
+      });
+    },
+    [books]
+  );
+
+  const handleRevertBook = useCallback(
+    (bookId: string) => {
+      const book = books.find((b) => b.id === bookId);
+      if (!book) return;
+      setDraftsById((prev) => ({
+        ...prev,
+        [bookId]: createInitialDraft(book),
+      }));
+    },
+    [books]
+  );
+
+  const handleToggleApproved = useCallback((bookId: string) => {
+    setDraftsById((prev) => {
+      const current = prev[bookId];
+      if (!current) return prev;
+      return {
+        ...prev,
+        [bookId]: { ...current, approved: !current.approved },
+      };
+    });
+  }, []);
+
+  const handleApplyBulk = useCallback(
+    async (payload: { author: string; series: string; saveCanonical: boolean }) => {
+      const selectedBooks = books.filter((b) => selectedIds.has(b.id));
+
+      setDraftsById((prev) =>
+        applyBulkAuthorAndSeries(prev, selectedIds, {
+          author: payload.author,
+          series: payload.series,
+        })
+      );
+
+      if (payload.saveCanonical) {
+        if (payload.author) {
+          const authorVariants = new Set<string>([payload.author]);
+          for (const b of selectedBooks) {
+            if (b.authorDisplay.trim()) authorVariants.add(b.authorDisplay.trim());
+          }
+          for (const variant of authorVariants) {
+            await handleUpsertAuthorAlias(variant, payload.author);
+          }
+        }
+        if (payload.series) {
+          const seriesVariants = new Set<string>([payload.series]);
+          for (const b of selectedBooks) {
+            if (b.series?.trim()) seriesVariants.add(b.series.trim());
+          }
+          for (const variant of seriesVariants) {
+            await handleUpsertSeriesAlias(variant, payload.series);
+          }
+        }
+      }
+    },
+    [books, handleUpsertAuthorAlias, handleUpsertSeriesAlias, selectedIds]
+  );
+
+  const handleAssignSequence = useCallback(
+    (sortBy: SequenceSortMode, startAt: number) => {
+      const { orderedBooks, draftsById: nextDrafts } = assignSequentialSeriesIndices(
+        books,
+        draftsById,
+        selectedIds,
+        { sortBy, startAt }
+      );
+      setBooks(orderedBooks);
+      setDraftsById(nextDrafts);
+    },
+    [books, draftsById, selectedIds]
+  );
+
+  const handleReorderBooks = useCallback((sourceId: string, targetId: string) => {
+    setBooks((prev) => reorderBooksList(prev, sourceId, targetId));
+  }, []);
+
+  const handleConfirmCover = useCallback(
+    (selection: SelectedCoverDraft | null) => {
+      if (!coverPickerBookId) return;
+      setDraftsById((prev) => {
+        const current = prev[coverPickerBookId];
+        if (!current) return prev;
+        return {
+          ...prev,
+          [coverPickerBookId]: applySelectedCover(current, selection),
+        };
+      });
+      setCoverPickerBookId(null);
+    },
+    [coverPickerBookId]
+  );
+
+  // Step 4: Prepare & execute safe export batch
+  const exportTargetBooks = useMemo(() => {
+    const approved = books.filter((b) => draftsById[b.id]?.approved);
+    if (approved.length > 0) return { mode: 'approved' as const, list: approved };
+    const selected = books.filter((b) => selectedIds.has(b.id));
+    return { mode: 'selected' as const, list: selected };
+  }, [books, draftsById, selectedIds]);
+
+  const handleOpenExportModal = useCallback(() => {
+    if (exportTargetBooks.list.length === 0) {
+      setNotice('Marca al menos un libro como «Aprobado» o selecciónalo con casilla antes de exportar al NAS.');
+      return;
+    }
+
+    const reqs: ExportBookRequest[] = exportTargetBooks.list
+      .map((book) => {
+        const draft = draftsById[book.id];
+        return draft ? { book, draft } : null;
+      })
+      .filter((item): item is ExportBookRequest => item !== null);
+
+    setExportProgressById({});
+    setExportSummary(null);
+    setExportItems(reqs);
+  }, [draftsById, exportTargetBooks.list]);
+
+  const handleStartExport = useCallback(async () => {
+    if (!exportItems || exportItems.length === 0) return;
+
+    if (!window.epubPrep) {
+      setExportSummary({
+        total: exportItems.length,
+        succeeded: 0,
+        failed: exportItems.length,
+        results: exportItems.map(({ book }) => ({
+          bookId: book.id,
+          sourcePath: book.filePath,
+          ok: false,
+          stage: 'error',
+          error:
+            'La escritura de archivos EPUB, el respaldo local y el envío SMB al NAS se ejecutan exclusivamente desde la aplicación de escritorio Electron.',
+        })),
+      });
+      return;
+    }
+
+    setIsExporting(true);
+    setExportProgressById({});
+    setExportSummary(null);
+    try {
+      const summary = await window.epubPrep.exportBooks(exportItems);
+      setExportSummary(summary);
+
+      // Remove moved source books from the active workspace list if they were moved successfully
+      const movedSuccessIds = new Set(
+        summary.results.filter((r) => r.ok && r.removedSource).map((r) => r.bookId)
+      );
+      if (movedSuccessIds.size > 0) {
+        setBooks((prev) => prev.filter((b) => !movedSuccessIds.has(b.id)));
+        setSelectedIds((prev) => {
+          const next = new Set(prev);
+          for (const id of movedSuccessIds) next.delete(id);
+          return next;
+        });
+      }
+    } catch (error) {
+      const msg =
+        error instanceof Error ? error.message : 'Error inesperado al ejecutar el lote de exportación.';
+      setExportSummary({
+        total: exportItems.length,
+        succeeded: 0,
+        failed: exportItems.length,
+        results: exportItems.map(({ book }) => ({
+          bookId: book.id,
+          sourcePath: book.filePath,
+          ok: false,
+          stage: 'error',
+          error: msg,
+        })),
+      });
+    } finally {
+      setIsExporting(false);
+    }
+  }, [exportItems]);
+
+  const handleCloseExportModal = useCallback(() => {
+    if (isExporting) return;
+    setExportItems(null);
+    setExportProgressById({});
+    setExportSummary(null);
+  }, [isExporting]);
+
+  const handleRemoveBook = useCallback((id: string) => {
+    setBooks((prev) => prev.filter((book) => book.id !== id));
+    setDraftsById((prev) => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    setProposalsById((prev) => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      next.delete(id);
+      return next;
+    });
+  }, []);
+
+  const handleClearAll = useCallback(() => {
+    setBooks([]);
+    setDraftsById({});
+    setProposalsById({});
+    setSelectedIds(new Set());
+    setErrors([]);
+    setNotice(null);
+    setSearchQuery('');
+  }, []);
+
+  const filteredBooks = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return books;
+    return books.filter((book) => {
+      const draft = draftsById[book.id];
+      return (
+        (draft?.title || book.title).toLowerCase().includes(q) ||
+        (draft?.author || book.authorDisplay).toLowerCase().includes(q) ||
+        (draft?.series || book.series || '').toLowerCase().includes(q) ||
+        book.fileName.toLowerCase().includes(q) ||
+        (draft?.language || book.language).toLowerCase().includes(q)
+      );
+    });
+  }, [books, draftsById, searchQuery]);
+
+  const stats = useMemo(() => {
+    const withCover = books.filter((b) => Boolean(draftsById[b.id]?.selectedCover || b.cover)).length;
+    const withSeries = books.filter((b) => Boolean((draftsById[b.id]?.series ?? b.series)?.trim())).length;
+    const approvedCount = books.filter((b) => draftsById[b.id]?.approved).length;
+    return {
+      total: books.length,
+      withCover,
+      withSeries,
+      approvedCount,
+    };
+  }, [books, draftsById]);
+
+  const coverPickerBook = coverPickerBookId
+    ? books.find((b) => b.id === coverPickerBookId) ?? null
+    : null;
+
+  return (
+    <div className="book-canvas min-h-screen text-[#1E1B18] transition-colors dark:text-[#EDE8DF]">
+      {/* Hidden browser fallback inputs when running outside Electron */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".epub,application/epub+zip"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          void handleBrowserFileInput(e.target.files);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={folderInputRef}
+        type="file"
+        multiple
+        className="hidden"
+        {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
+        onChange={(e) => {
+          void handleBrowserFileInput(e.target.files);
+          e.target.value = '';
+        }}
+      />
+
+      {/* Full-window drag overlay */}
+      {isDragActive && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#14110E]/70 p-6 backdrop-blur-[2px]"
+          aria-live="polite"
+        >
+          <div className="book-paper flex max-w-lg flex-col items-center rounded-xl border-2 border-dashed border-[#1F4E43] px-10 py-12 text-center dark:border-[#4E9A84]">
+            <Upload className="h-10 w-10 text-[#1F4E43] dark:text-[#5AB39C]" />
+            <h2 className="mt-4 text-xl font-semibold text-[#1E1B18] dark:text-[#F0EBE1]">
+              Suelta tus archivos EPUB o carpetas
+            </h2>
+            <p className="mt-2 text-sm text-[#635A4F] dark:text-[#A89E90]">
+              Se escanearán automáticamente todas las subcarpetas para extraer metadatos y portadas.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Top Bar */}
+      <header className="book-paper sticky top-0 z-30 border-b border-[#DDD4C5] backdrop-blur-sm dark:border-[#332D27]">
+        <div className="mx-auto flex h-16 max-w-[1440px] items-center justify-between gap-8 px-6">
+          <div className="flex items-center gap-3 shrink-0">
+            <span className="font-display text-xl font-bold tracking-tight text-[#1E1B18] dark:text-[#F2EDE4] whitespace-nowrap">
+              EpubPrep
+            </span>
+          </div>
+
+          <div className="hidden md:flex items-center gap-2 text-xs text-[#6B6155] dark:text-[#A39A8C] tabular-nums">
+            {stats.total > 0 ? (
+              <>
+                <span>
+                  {stats.total} {stats.total === 1 ? 'libro' : 'libros'}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>{stats.withCover} con portada</span>
+                <span aria-hidden="true">·</span>
+                <span>{stats.withSeries} en serie</span>
+                {stats.approvedCount > 0 && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-medium text-[#1F4E43] dark:text-[#5AB39C]">
+                      {stats.approvedCount} {stats.approvedCount === 1 ? 'aprobado' : 'aprobados'}
+                    </span>
+                  </>
+                )}
+              </>
+            ) : (
+              <span>Preparación segura de biblioteca EPUB para Calibre-Web y Kobo</span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => void handleSelectFiles()}
+              disabled={isLoading || isNormalizing || isExporting}
+              className="inline-flex items-center gap-2 rounded-lg bg-[#1F4E43] px-3.5 py-2 text-xs font-medium text-[#FAF7F0] transition-colors hover:bg-[#173D34] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1F4E43] disabled:opacity-60 dark:bg-[#2A6859] dark:text-[#F6F2EA] dark:hover:bg-[#337B6A] dark:focus-visible:outline-[#5AB39C] whitespace-nowrap shrink-0"
+            >
+              <FilePlus2 className="h-4 w-4" />
+              Añadir EPUB
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleSelectFolder()}
+              disabled={isLoading || isNormalizing || isExporting}
+              className="inline-flex items-center gap-2 rounded-lg border border-[#CFC5B4] bg-[#F6F1E7] px-3.5 py-2 text-xs font-medium text-[#2E2924] transition-colors hover:bg-[#ECE4D5] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1F4E43] disabled:opacity-60 dark:border-[#3E372F] dark:bg-[#27231E] dark:text-[#E5DFD3] dark:hover:bg-[#322D27] dark:focus-visible:outline-[#5AB39C] whitespace-nowrap shrink-0"
+            >
+              <FolderOpen className="h-4 w-4" />
+              Abrir carpeta
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setIsSettingsOpen(true)}
+              disabled={isExporting}
+              aria-label="Abrir configuración"
+              title="Configuración NAS, respaldos y diccionario SQLite"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#D4CBB9] bg-[#F6F1E7] px-3 py-2 text-xs font-medium text-[#2E2924] transition-colors hover:bg-[#ECE4D5] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1F4E43] disabled:opacity-60 dark:border-[#3E372F] dark:bg-[#27231E] dark:text-[#E5DFD3] dark:hover:bg-[#322D27] whitespace-nowrap shrink-0"
+            >
+              <Settings className="h-4 w-4" />
+              Ajustes
+            </button>
+
+            <button
+              type="button"
+              onClick={handleToggleTheme}
+              aria-label={theme === 'dark' ? 'Cambiar a tema claro' : 'Cambiar a tema oscuro'}
+              title={theme === 'dark' ? 'Tema claro (papel)' : 'Tema oscuro (tela)'}
+              className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-[#D4CBB9] bg-[#F6F1E7] text-[#5C5347] transition-colors hover:bg-[#ECE4D5] hover:text-[#1E1B18] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1F4E43] dark:border-[#3E372F] dark:bg-[#27231E] dark:text-[#C4BBB0] dark:hover:bg-[#322D27] dark:hover:text-[#F0EBE1] shrink-0"
+            >
+              {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Main Content */}
+      <main className="mx-auto max-w-[1440px] space-y-5 px-6 py-6">
+        {notice && (
+          <div
+            role="status"
+            className="flex items-start justify-between gap-4 rounded-lg border border-[#C6D8D2] bg-[#F2F7F5] px-4 py-3 text-sm text-[#1D433A] dark:border-[#2C4F45] dark:bg-[#192824] dark:text-[#CBE7DD]"
+          >
+            <div className="flex items-start gap-3">
+              <Info className="mt-0.5 h-4 w-4 shrink-0 text-[#1F4E43] dark:text-[#5AB39C]" />
+              <p className="text-xs leading-relaxed">{notice}</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setNotice(null)}
+              aria-label="Cerrar aviso"
+              className="rounded p-1 text-[#1F4E43] transition-colors hover:bg-[#E1EEE9] dark:text-[#7ACBB6] dark:hover:bg-[#223933]"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        )}
+
+        {errors.length > 0 && (
+          <div
+            role="alert"
+            className="flex items-start justify-between gap-4 rounded-lg border border-[#D9B6B1] bg-[#FBF2F0] px-4 py-3 text-sm text-[#7A2722] dark:border-[#5C2B28] dark:bg-[#2C1817] dark:text-[#F0C2BE]"
+          >
+            <div className="flex items-start gap-3">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#9B2C25] dark:text-[#E5847D]" />
+              <div className="space-y-1">
+                <p className="font-medium">
+                  No se pudieron procesar {errors.length}{' '}
+                  {errors.length === 1 ? 'elemento' : 'elementos'}
+                </p>
+                <ul className="space-y-0.5 text-xs text-[#8C342E] dark:text-[#E3A9A4]">
+                  {errors.slice(0, 4).map((err, idx) => (
+                    <li key={`${err.filePath}-${idx}`}>
+                      <span className="font-mono font-medium">{err.fileName}</span>: {err.message}
+                    </li>
+                  ))}
+                  {errors.length > 4 && <li>… y {errors.length - 4} más.</li>}
+                </ul>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setErrors([])}
+              aria-label="Cerrar aviso de errores"
+              className="rounded p-1 text-[#8C342E] transition-colors hover:bg-[#F3DFDC] dark:text-[#E3A9A4] dark:hover:bg-[#3E2220]"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        )}
+
+        {books.length === 0 && !isLoading ? (
+          <section
+            aria-label="Zona de carga de archivos EPUB"
+            className="book-paper flex min-h-[520px] flex-col items-center justify-center rounded-xl border border-dashed border-[#C7BCA9] px-8 py-16 text-center transition-colors dark:border-[#433C34]"
+          >
+            <div className="flex h-14 w-14 items-center justify-center rounded-xl border border-[#D5CCBC] bg-[#F2ECE0] text-[#1F4E43] dark:border-[#3A342C] dark:bg-[#27231E] dark:text-[#5AB39C]">
+              <Upload className="h-7 w-7" />
+            </div>
+
+            <h1 className="mt-6 max-w-xl text-balance text-2xl font-semibold tracking-tight text-[#1E1B18] dark:text-[#F2EDE4]">
+              Arrastra archivos .epub o carpetas completas aquí
+            </h1>
+
+            <p className="mt-2.5 max-w-lg text-sm leading-relaxed text-[#635A4F] dark:text-[#A89E90]">
+              EpubPrep leerá los metadatos EPUB 2 y EPUB 3, buscará portadas limpias y sinopsis en
+              español, incrustará los cambios con respaldo previo y enviará los libros verificados
+              a tu NAS.
+            </p>
+
+            <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
+              <button
+                type="button"
+                onClick={() => void handleSelectFiles()}
+                className="inline-flex items-center gap-2 rounded-lg bg-[#1F4E43] px-5 py-2.5 text-sm font-medium text-[#FAF7F0] transition-colors hover:bg-[#173D34] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1F4E43] dark:bg-[#2A6859] dark:text-[#F6F2EA] dark:hover:bg-[#337B6A] dark:focus-visible:outline-[#5AB39C] whitespace-nowrap"
+              >
+                <FilePlus2 className="h-4 w-4" />
+                Seleccionar archivos .epub
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleSelectFolder()}
+                className="inline-flex items-center gap-2 rounded-lg border border-[#CFC5B4] bg-[#F6F1E7] px-5 py-2.5 text-sm font-medium text-[#2E2924] transition-colors hover:bg-[#ECE4D5] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1F4E43] dark:border-[#3E372F] dark:bg-[#27231E] dark:text-[#E5DFD3] dark:hover:bg-[#322D27] dark:focus-visible:outline-[#5AB39C] whitespace-nowrap"
+              >
+                <FolderOpen className="h-4 w-4" />
+                Seleccionar carpeta
+              </button>
+            </div>
+
+            <p className="mt-8 text-xs text-[#756A5C] dark:text-[#968D80]">
+              Respaldo local automático · Etiquetas duales EPUB 2 + EPUB 3 · Envío verificado al NAS
+            </p>
+          </section>
+        ) : (
+          <section className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div className="flex flex-1 flex-wrap items-center gap-3">
+                <div className="relative w-full max-w-sm">
+                  <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#857A6C] dark:text-[#8E8477]" />
+                  <input
+                    type="search"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Filtrar por título, autor, serie o archivo…"
+                    className="book-paper w-full rounded-lg border border-[#D4CBB9] py-2 pl-9 pr-3 text-sm text-[#1E1B18] placeholder:text-[#8E8375] focus:border-[#1F4E43] focus:outline-none focus:ring-2 focus:ring-[#1F4E43]/20 dark:border-[#3B342C] dark:text-[#EDE8DF] dark:placeholder:text-[#7E7569] dark:focus:border-[#5AB39C] dark:focus:ring-[#5AB39C]/20"
+                  />
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => void handleNormalizeBooks()}
+                  disabled={isNormalizing || isExporting || books.length === 0}
+                  className="inline-flex items-center gap-2 rounded-lg border border-[#1F4E43] bg-[#EAF2EF] px-4 py-2 text-xs font-medium text-[#1F4E43] transition-colors hover:bg-[#DCEAE4] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1F4E43] disabled:opacity-60 dark:border-[#4E9A84] dark:bg-[#1A2D28] dark:text-[#6EC5AD] dark:hover:bg-[#223B34] whitespace-nowrap shrink-0"
+                >
+                  {isNormalizing ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <ScanSearch className="h-4 w-4" />
+                  )}
+                  {isNormalizing ? 'Buscando y normalizando…' : 'Buscar y normalizar'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleOpenExportModal}
+                  disabled={isNormalizing || isExporting || exportTargetBooks.list.length === 0}
+                  className="inline-flex items-center gap-2 rounded-lg bg-[#1F4E43] px-4 py-2 text-xs font-medium text-[#FAF7F0] transition-colors hover:bg-[#173D34] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1F4E43] disabled:opacity-50 dark:bg-[#2A6859] dark:text-[#F6F2EA] dark:hover:bg-[#337B6A] whitespace-nowrap shrink-0 tabular-nums"
+                >
+                  <HardDriveUpload className="h-4 w-4" />
+                  {exportTargetBooks.list.length > 0
+                    ? exportTargetBooks.mode === 'approved'
+                      ? `Exportar aprobados al NAS (${exportTargetBooks.list.length})`
+                      : `Exportar seleccionados al NAS (${exportTargetBooks.list.length})`
+                    : 'Exportar al NAS'}
+                </button>
+              </div>
+
+              <div className="flex items-center gap-4 text-xs text-[#6B6155] dark:text-[#A39A8C]">
+                <span className="tabular-nums">
+                  Mostrando {filteredBooks.length} de {books.length}
+                </span>
+                <span aria-hidden="true">·</span>
+                <button
+                  type="button"
+                  onClick={handleClearAll}
+                  disabled={isNormalizing || isExporting}
+                  className="font-medium text-[#544B41] transition-colors hover:text-[#8E2A2A] focus-visible:outline-2 focus-visible:outline-[#1F4E43] disabled:opacity-50 dark:text-[#C4BBB0] dark:hover:text-red-400 whitespace-nowrap"
+                >
+                  Limpiar lista
+                </button>
+              </div>
+            </div>
+
+            <BookTable
+              books={filteredBooks}
+              draftsById={draftsById}
+              proposalsById={proposalsById}
+              selectedIds={selectedIds}
+              canonicalAuthors={canonicalAuthors}
+              canonicalSeries={canonicalSeries}
+              isLoading={isLoading}
+              isNormalizing={isNormalizing}
+              onToggleSelect={handleToggleSelect}
+              onToggleSelectAllVisible={handleToggleSelectAllVisible}
+              onClearSelection={handleClearSelection}
+              onUpdateField={handleUpdateField}
+              onAcceptSuggestion={handleAcceptSuggestion}
+              onAcceptAllSuggestionsForBook={handleAcceptAllSuggestionsForBook}
+              onAcceptAllSuggestionsForSelected={handleAcceptAllSuggestionsForSelected}
+              onRevertField={handleRevertField}
+              onRevertBook={handleRevertBook}
+              onToggleApproved={handleToggleApproved}
+              onApplyBulk={handleApplyBulk}
+              onAssignSequence={handleAssignSequence}
+              onReorderBooks={handleReorderBooks}
+              onOpenCoverPicker={(bookId) => setCoverPickerBookId(bookId)}
+              onRemoveBook={handleRemoveBook}
+            />
+          </section>
+        )}
+      </main>
+
+      {/* CoverPicker Modal */}
+      {coverPickerBook && draftsById[coverPickerBook.id] && (
+        <CoverPicker
+          book={coverPickerBook}
+          currentSelection={draftsById[coverPickerBook.id].selectedCover}
+          proposal={proposalsById[coverPickerBook.id]}
+          onConfirm={handleConfirmCover}
+          onClose={() => setCoverPickerBookId(null)}
+        />
+      )}
+
+      {/* Settings Modal */}
+      {isSettingsOpen && (
+        <SettingsModal
+          settings={settings}
+          canonicalAuthors={canonicalAuthors}
+          canonicalSeries={canonicalSeries}
+          onSaveSettings={handleSaveSettings}
+          onUpsertAuthorAlias={handleUpsertAuthorAlias}
+          onDeleteAuthorAlias={handleDeleteAuthorAlias}
+          onUpsertSeriesAlias={handleUpsertSeriesAlias}
+          onDeleteSeriesAlias={handleDeleteSeriesAlias}
+          onClose={() => setIsSettingsOpen(false)}
+        />
+      )}
+
+      {/* Step 4: Batch Export & NAS Transfer Modal */}
+      {exportItems && (
+        <ExportModal
+          items={exportItems}
+          settings={settings}
+          isExporting={isExporting}
+          progressByBookId={exportProgressById}
+          summary={exportSummary}
+          onStartExport={() => void handleStartExport()}
+          onClose={handleCloseExportModal}
+        />
+      )}
+    </div>
+  );
+}

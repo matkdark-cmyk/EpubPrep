@@ -1,0 +1,142 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Fraunces", Georgia, "Times New Roman", serif;
+  --font-sans: "Public Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    color-scheme: light;
+  }
+
+  html.dark {
+    color-scheme: dark;
+  }
+
+  h1, h2, h3, h4 {
+    font-family: var(--font-display);
+  }
+}
+
+/*
+ * Tactile porous cotton book paper (Light) & embossed woven bookbinding cloth (Dark).
+ * Uses SVG feDiffuseLighting bump maps + organic fiber pores so the grain feels genuinely physical
+ * while keeping crisp reading contrast across every surface.
+ */
+.book-canvas {
+  background-color: #ebe2d2;
+  background-image:
+    radial-gradient(ellipse at 50% 0%, rgba(255, 250, 240, 0.42), transparent 68%),
+    radial-gradient(ellipse at 50% 100%, rgba(112, 86, 54, 0.14), transparent 72%),
+    /* Fine organic pulp flecks & pores */
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='220' height='220' viewBox='0 0 220 220'%3E%3Cfilter id='pores'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='1.35' numOctaves='3' seed='7' stitchTiles='stitch'/%3E%3CfeColorMatrix type='matrix' values='0 0 0 0 0.34  0 0 0 0 0.25  0 0 0 0 0.16  0 0 0 0.16 0'/%3E%3C/filter%3E%3Crect width='220' height='220' filter='url(%23pores)'/%3E%3C/svg%3E"),
+    /* 3D lit embossed cotton paper tooth */
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='260' height='260' viewBox='0 0 260 260'%3E%3Cfilter id='paperLight'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.62' numOctaves='5' seed='3' stitchTiles='stitch' result='noise'/%3E%3CfeDiffuseLighting in='noise' lighting-color='%23f6efe0' surfaceScale='1.9' result='lit'%3E%3CfeDistantLight azimuth='45' elevation='56'/%3E%3C/feDiffuseLighting%3E%3C/filter%3E%3Crect width='260' height='260' filter='url(%23paperLight)' opacity='0.52'/%3E%3C/svg%3E"),
+    /* Subtle laid-paper horizontal chain lines */
+    repeating-linear-gradient(
+      0deg,
+      rgba(96, 74, 48, 0.032) 0px,
+      rgba(96, 74, 48, 0.032) 1px,
+      transparent 1px,
+      transparent 4px
+    );
+  box-shadow: inset 0 0 80px rgba(78, 58, 36, 0.11);
+}
+
+.dark .book-canvas {
+  background-color: #171411;
+  background-image:
+    radial-gradient(ellipse at 50% 0%, rgba(62, 52, 42, 0.42), transparent 68%),
+    radial-gradient(ellipse at 50% 100%, rgba(0, 0, 0, 0.45), transparent 72%),
+    /* Fine dark linen / leatherette pores */
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='220' height='220' viewBox='0 0 220 220'%3E%3Cfilter id='dp'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='1.45' numOctaves='3' seed='11' stitchTiles='stitch'/%3E%3CfeColorMatrix type='matrix' values='0 0 0 0 0.85  0 0 0 0 0.78  0 0 0 0 0.68  0 0 0 0.11 0'/%3E%3C/filter%3E%3Crect width='220' height='220' filter='url(%23dp)'/%3E%3C/svg%3E"),
+    /* Embossed buckram cloth relief */
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240' viewBox='0 0 240 240'%3E%3Cfilter id='clothDark'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.78' numOctaves='4' seed='5' stitchTiles='stitch' result='n'/%3E%3CfeDiffuseLighting in='n' lighting-color='%23332c25' surfaceScale='2.2' result='l'%3E%3CfeDistantLight azimuth='45' elevation='52'/%3E%3C/feDiffuseLighting%3E%3C/filter%3E%3Crect width='240' height='240' filter='url(%23clothDark)' opacity='0.48'/%3E%3C/svg%3E"),
+    /* Subtle cross-weave bookbinding thread lines */
+    repeating-linear-gradient(
+      90deg,
+      rgba(255, 245, 228, 0.028) 0px,
+      rgba(255, 245, 228, 0.028) 1px,
+      transparent 1px,
+      transparent 3px
+    ),
+    repeating-linear-gradient(
+      0deg,
+      rgba(255, 245, 228, 0.024) 0px,
+      rgba(255, 245, 228, 0.024) 1px,
+      transparent 1px,
+      transparent 3px
+    );
+  box-shadow: inset 0 0 90px rgba(0, 0, 0, 0.52);
+}
+
+/* Pressed porous book-leaf surface for cards, header, and table */
+.book-paper {
+  background-color: #f8f3e8;
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='200' viewBox='0 0 200 200'%3E%3Cfilter id='sp'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='1.25' numOctaves='3' seed='4' stitchTiles='stitch'/%3E%3CfeColorMatrix type='matrix' values='0 0 0 0 0.36  0 0 0 0 0.27  0 0 0 0 0.17  0 0 0 0.115 0'/%3E%3C/filter%3E%3Crect width='200' height='200' filter='url(%23sp)'/%3E%3C/svg%3E"),
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='220' height='220' viewBox='0 0 220 220'%3E%3Cfilter id='sl'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.68' numOctaves='4' seed='2' stitchTiles='stitch' result='n'/%3E%3CfeDiffuseLighting in='n' lighting-color='%23fcf8ee' surfaceScale='1.35' result='l'%3E%3CfeDistantLight azimuth='45' elevation='60'/%3E%3C/feDiffuseLighting%3E%3C/filter%3E%3Crect width='220' height='220' filter='url(%23sl)' opacity='0.4'/%3E%3C/svg%3E");
+  box-shadow:
+    inset 0 1px 0 rgba(255, 253, 247, 0.78),
+    0 1px 2px rgba(56, 42, 26, 0.08),
+    0 4px 0 -2px #efe7d8,
+    0 4px 0 -1px rgba(164, 146, 121, 0.35);
+}
+
+.dark .book-paper {
+  background-color: #211d19;
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='200' viewBox='0 0 200 200'%3E%3Cfilter id='spd'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='1.35' numOctaves='3' seed='9' stitchTiles='stitch'/%3E%3CfeColorMatrix type='matrix' values='0 0 0 0 0.88  0 0 0 0 0.81  0 0 0 0 0.72  0 0 0 0.085 0'/%3E%3C/filter%3E%3Crect width='200' height='200' filter='url(%23spd)'/%3E%3C/svg%3E"),
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='220' height='220' viewBox='0 0 220 220'%3E%3Cfilter id='sld'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='4' seed='6' stitchTiles='stitch' result='n'/%3E%3CfeDiffuseLighting in='n' lighting-color='%23383029' surfaceScale='1.6' result='l'%3E%3CfeDistantLight azimuth='45' elevation='55'/%3E%3C/feDiffuseLighting%3E%3C/filter%3E%3Crect width='220' height='220' filter='url(%23sld)' opacity='0.38'/%3E%3C/svg%3E");
+  box-shadow:
+    inset 0 1px 0 rgba(255, 245, 230, 0.06),
+    0 2px 6px rgba(0, 0, 0, 0.35),
+    0 4px 0 -2px #1a1714,
+    0 4px 0 -1px rgba(72, 62, 52, 0.55);
+}
+
+/* Header uses porous paper without stacked-page drop shadow */
+header.book-paper {
+  box-shadow:
+    inset 0 -1px 0 rgba(120, 96, 68, 0.1),
+    0 1px 6px rgba(48, 36, 22, 0.06);
+}
+
+.dark header.book-paper {
+  box-shadow:
+    inset 0 -1px 0 rgba(255, 244, 226, 0.05),
+    0 2px 10px rgba(0, 0, 0, 0.32);
+}
+
+/* Search input keeps subtle paper grain without stacked-leaf shadow */
+input.book-paper {
+  box-shadow: inset 0 1px 2px rgba(64, 48, 30, 0.08);
+}
+
+.dark input.book-paper {
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.35);
+}
+
+/* Subtle book spine crease & page-edge shadow for cover thumbnails */
+.book-cover-frame {
+  position: relative;
+  box-shadow:
+    inset 4px 0 5px -2px rgba(20, 14, 8, 0.4),
+    inset -1px 0 0 rgba(255, 250, 240, 0.35),
+    2px 3px 6px rgba(24, 18, 12, 0.18);
+}
+
+.dark .book-cover-frame {
+  box-shadow:
+    inset 4px 0 6px -2px rgba(0, 0, 0, 0.65),
+    inset -1px 0 0 rgba(255, 245, 230, 0.12),
+    2px 3px 8px rgba(0, 0, 0, 0.5);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}

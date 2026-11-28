@@ -1,0 +1,72 @@
+appId: com.epubprep.desktop
+productName: EpubPrep
+copyright: Copyright © 2026 EpubPrep
+npmRebuild: false
+asar: true
+
+directories:
+  buildResources: build
+  output: release
+
+asarUnpack:
+  - node_modules/better-sqlite3/**/*
+  - node_modules/sharp/**/*
+  - node_modules/@img/**/*
+  - "**/*.node"
+  - "**/*.dll"
+
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - build/icon.png
+  - build/icon.ico
+  - package.json
+  - node_modules/better-sqlite3/**/*
+  - node_modules/sharp/**/*
+  - node_modules/@img/colour/**/*
+  - node_modules/@img/sharp-win32-x64/**/*
+  - node_modules/detect-libc/**/*
+  - node_modules/semver/**/*
+  - "!**/*.map"
+  - "!node_modules/@img/sharp-linux-*/**/*"
+  - "!node_modules/@img/sharp-libvips-linux-*/**/*"
+  - "!node_modules/@img/sharp-darwin-*/**/*"
+  - "!node_modules/@img/sharp-libvips-darwin-*/**/*"
+  - "!node_modules/better-sqlite3/prebuilds/linux*.node"
+  - "!node_modules/better-sqlite3/prebuilds/darwin*.node"
+  - "!node_modules/better-sqlite3/deps/**/*"
+  - "!node_modules/better-sqlite3/src/**/*"
+  - "!node_modules/sharp/src/**/*"
+  - "!node_modules/@tailwindcss/**/*"
+  - "!node_modules/lightningcss*/**/*"
+  - "!node_modules/@rolldown/**/*"
+  - "!node_modules/vite/**/*"
+  - "!node_modules/@google/**/*"
+  - "!node_modules/express/**/*"
+
+win:
+  icon: build/icon.ico
+  requestedExecutionLevel: asInvoker
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+
+nsis:
+  script: build/installer.nsi
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: EpubPrep
+  installerLanguages:
+    - es_ES
+  language: "3082"
+  artifactName: EpubPrep-Setup-${version}-x64.${ext}
+
+portable:
+  artifactName: EpubPrep-Portable-${version}-x64.${ext}

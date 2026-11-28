@@ -1,0 +1,6 @@
+{
+  "name": "EpubPrep",
+  "description": "Aplicación de escritorio para inspeccionar, limpiar, normalizar metadatos y portadas de archivos EPUB en español.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
