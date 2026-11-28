@@ -29,10 +29,9 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 20
-          cache: npm
 
       - name: Instalar dependencias
-        run: npm install
+        run: npm install --no-audit --no-fund
 
       - name: Generar íconos de Windows (.ico y .png)
         run: npm run build:icon
@@ -45,21 +44,7 @@ jobs:
 
       - name: Calcular versión automática de lanzamiento
         id: version
-        shell: pwsh
-        run: |
-          $pkg = Get-Content package.json -Raw | ConvertFrom-Json
-          if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -match '^v(\d+\.\d+\.\d+)') {
-            $releaseVersion = $Matches[1]
-          } else {
-            $parts = $pkg.version.Split('.')
-            $major = $parts[0]
-            $minor = $parts[1]
-            $releaseVersion = "$major.$minor.$env:GITHUB_RUN_NUMBER"
-          }
-          $pkg.version = $releaseVersion
-          $pkg | ConvertTo-Json -Depth 20 | Set-Content package.json -Encoding UTF8
-          Write-Output "VERSION=$releaseVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          Write-Host "Versión de lanzamiento Windows: v$releaseVersion"
+        run: node scripts/bump-ci-version.mjs
 
       - name: Compilar aplicación (Vite + Electron)
         run: npm run build
