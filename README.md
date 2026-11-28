@@ -6,7 +6,7 @@ Aplicación de escritorio para **Windows** diseñada para limpiar, normalizar me
 
 ## Requisitos
 
-- **Node.js 20+** y **npm 10+**
+- **Node.js 22+** y **npm 10+**
 - **Windows 10/11 (x64)** para ejecutar los artefactos `.exe`
 
 ---
