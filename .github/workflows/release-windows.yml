@@ -52,6 +52,22 @@ jobs:
       - name: Verificar binarios nativos Windows (better-sqlite3 y sharp)
         run: node scripts/prepare-win-natives.mjs
 
+      - name: Crear etiqueta y Release en GitHub antes de subir artefactos
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ steps.version.outputs.VERSION }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          $tag = "v$env:RELEASE_VERSION"
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --title "EpubPrep $tag" --generate-notes --target "$env:GITHUB_SHA"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host "La Release $tag ya existe; se actualizarán sus archivos."
+          }
+
       - name: Empaquetar instalador NSIS + Portátil y publicar en GitHub Releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -21,4 +21,9 @@ if (tagMatch) {
 
 pkg.version = releaseVersion;
 fs.writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`, 'utf8');
+
+if (process.env.GITHUB_OUTPUT) {
+  fs.appendFileSync(process.env.GITHUB_OUTPUT, `VERSION=${releaseVersion}\n`, 'utf8');
+}
+
 console.log(`Versión de lanzamiento Windows: v${releaseVersion}`);
