@@ -122,10 +122,31 @@ export function revertFieldToOriginal(
 export function applyBulkAuthorAndSeries(
   draftsById: Record<string, BookDraft>,
   selectedIds: Set<string>,
-  updates: { author?: string; series?: string }
+  updates: { author?: string; series?: string; unifySeriesCasing?: boolean }
 ): Record<string, BookDraft> {
   const nextAuthor = updates.author?.trim();
-  const nextSeries = updates.series?.trim();
+  const rawSeries = updates.series?.trim();
+  const nextSeries =
+    rawSeries && updates.unifySeriesCasing !== false
+      ? rawSeries
+          .replace(/\s+/g, ' ')
+          .split(' ')
+          .map((word, idx) => {
+            const lower = word.toLowerCase();
+            if (idx === 0) return word;
+            if (
+              ['a', 'al', 'con', 'de', 'del', 'e', 'el', 'en', 'la', 'las', 'los', 'o', 'para', 'por', 'sin', 'y'].includes(
+                lower
+              ) &&
+              word[0] === word[0].toUpperCase()
+            ) {
+              return lower;
+            }
+            return word;
+          })
+          .join(' ')
+      : rawSeries;
+
   if (!nextAuthor && !nextSeries) return draftsById;
 
   const next: Record<string, BookDraft> = { ...draftsById };

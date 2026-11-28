@@ -166,21 +166,27 @@ export async function searchGoogleBooks(
     const matches: ProviderBookMatch[] = items
       .map((entry) => entry.volumeInfo)
       .filter((info): info is GoogleVolumeInfo => Boolean(info?.title))
-      .map((info) => ({
-        provider: 'googleBooks' as const,
-        title: (info.title ?? '').trim(),
-        authors: Array.isArray(info.authors) ? info.authors.map((a) => a.trim()).filter(Boolean) : [],
-        description: (info.description ?? '').trim(),
-        publisher: (info.publisher ?? '').trim(),
-        date: (info.publishedDate ?? '').trim(),
-        isbn: pickBestIsbn(info.industryIdentifiers),
-        language: (info.language ?? '').trim().toLowerCase(),
-        categories: Array.isArray(info.categories) ? info.categories.filter(Boolean) : [],
-        coverUrl: normalizeGoogleCoverUrl(info.imageLinks),
-        coverWidth: null,
-        coverHeight: null,
-        score: scoreVolume(query, info),
-      }))
+      .map((info) => {
+        const rawDate = (info.publishedDate ?? '').trim();
+        const yearMatch = rawDate.match(/\b(1[4-9]\d{2}|20\d{2})\b/);
+        return {
+          provider: 'googleBooks' as const,
+          title: (info.title ?? '').trim(),
+          subtitle: (info.subtitle ?? '').trim(),
+          authors: Array.isArray(info.authors) ? info.authors.map((a) => a.trim()).filter(Boolean) : [],
+          description: (info.description ?? '').trim(),
+          publisher: (info.publisher ?? '').trim(),
+          date: rawDate,
+          firstPublishYear: yearMatch ? Number.parseInt(yearMatch[1], 10) : null,
+          isbn: pickBestIsbn(info.industryIdentifiers),
+          language: (info.language ?? '').trim().toLowerCase(),
+          categories: Array.isArray(info.categories) ? info.categories.filter(Boolean) : [],
+          coverUrl: normalizeGoogleCoverUrl(info.imageLinks),
+          coverWidth: null,
+          coverHeight: null,
+          score: scoreVolume(query, info),
+        };
+      })
       .sort((a, b) => b.score - a.score);
 
     return {

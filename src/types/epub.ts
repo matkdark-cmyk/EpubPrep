@@ -100,9 +100,15 @@ export interface CanonicalAlias {
   updatedAt: string;
 }
 
-export type ProviderName = 'appleBooks' | 'googleBooks' | 'openLibrary';
+export type ProviderName = 'appleBooks' | 'googleBooks' | 'openLibrary' | 'wikidata';
 export type SuggestionSource = 'normalizer' | 'sqlite' | ProviderName;
 export type DetectedLanguage = 'es' | 'en' | 'other' | 'unknown';
+export type SeriesOrderSource =
+  | 'explicit'
+  | 'providerSubtitle'
+  | 'wikidata'
+  | 'publishYear'
+  | 'none';
 
 export type ProposalFieldName =
   | 'title'
@@ -126,10 +132,14 @@ export interface ProviderCoverCandidate {
 export interface ProviderBookMatch {
   provider: ProviderName;
   title: string;
+  subtitle?: string;
   authors: string[];
   description: string;
   publisher: string;
   date: string;
+  firstPublishYear?: number | null;
+  series?: string | null;
+  seriesIndex?: string | null;
   isbn: string;
   language: string;
   categories: string[];
@@ -160,6 +170,8 @@ export interface BookNormalizationProposal {
   cleanedAuthor: string;
   detectedSeries: string | null;
   detectedSeriesIndex: string | null;
+  firstPublishYear?: number | null;
+  seriesOrderSource?: SeriesOrderSource;
   currentTitleLanguage: DetectedLanguage;
   currentDescriptionLanguage: DetectedLanguage;
   suggestions: FieldSuggestion[];
@@ -294,6 +306,110 @@ export interface RestoredSessionPayload {
   justUpdatedFromVersion: string | null;
 }
 
+export type SearchSourceCategory = 'store' | 'repository';
+export type SearchSourceEngine =
+  | 'html_scrape'
+  | 'apple_api'
+  | 'google_api'
+  | 'archive_api'
+  | 'openlibrary_api'
+  | 'gutendex_api'
+  | 'manual_search';
+export type SourceOpenMode = 'embedded' | 'external';
+
+export interface SearchSourceConfig {
+  id: string;
+  name: string;
+  category: SearchSourceCategory;
+  engine: SearchSourceEngine;
+  baseUrl: string;
+  searchUrlTemplate: string;
+  enabled: boolean;
+  sortOrder: number;
+  openMode: SourceOpenMode;
+  isOfficialKobo?: boolean;
+  updatedAt: string;
+}
+
+export interface SeriesOwnedBookInput {
+  bookId: string;
+  title: string;
+  author: string;
+  seriesIndex: string | null;
+}
+
+export interface SeriesCompletenessRequest {
+  seriesName: string;
+  authors: string[];
+  ownedBooks: SeriesOwnedBookInput[];
+}
+
+export interface MissingBookItem {
+  id: string;
+  seriesName: string;
+  seriesIndex: string | null;
+  title: string;
+  originalTitle?: string;
+  author: string;
+  publishYear: number | null;
+  description: string;
+  coverUrl: string | null;
+  source: 'wikidata' | 'openLibrary' | 'googleBooks' | 'gap';
+  reason: string;
+}
+
+export interface SeriesCompletenessResult {
+  seriesName: string;
+  totalKnownBooks: number;
+  ownedCount: number;
+  missingBooks: MissingBookItem[];
+  sourcesConsulted: string[];
+  checkedAt: string;
+  note?: string;
+}
+
+export interface AvailabilityQueryInput {
+  title: string;
+  author: string;
+  series?: string;
+  forceRefresh?: boolean;
+}
+
+export interface AvailabilityMatch {
+  sourceId: string;
+  sourceName: string;
+  category: SearchSourceCategory;
+  engine: SearchSourceEngine;
+  sortOrder: number;
+  openMode: SourceOpenMode;
+  isOfficialKobo: boolean;
+  status: 'found' | 'manual_search' | 'not_found' | 'error';
+  matchedTitle: string;
+  matchedAuthor?: string;
+  price?: string | null;
+  format?: string | null;
+  coverUrl?: string | null;
+  url: string;
+  ctaLabel: string;
+  badgeLabel?: string;
+  note?: string;
+}
+
+export interface BookAvailabilityResult {
+  queryTitle: string;
+  queryAuthor: string;
+  stores: AvailabilityMatch[];
+  repositories: AvailabilityMatch[];
+  searchedAt: string;
+  fromCache: boolean;
+}
+
+export interface OpenSourceUrlRequest {
+  url: string;
+  openMode: SourceOpenMode;
+  title?: string;
+}
+
 export interface EpubPrepApi {
   readonly isElectron: true;
   selectFiles: () => Promise<ScanResult>;
@@ -327,6 +443,12 @@ export interface EpubPrepApi {
   deleteCollectionEntry: (id: number) => Promise<boolean>;
   onWatcherEpubDetected: (listener: (payload: WatcherDetectedPayload) => void) => () => void;
   scanWatchedFolderNow: () => Promise<ScanResult>;
+  checkSeriesCompleteness: (request: SeriesCompletenessRequest) => Promise<SeriesCompletenessResult>;
+  findBookAvailability: (query: AvailabilityQueryInput) => Promise<BookAvailabilityResult>;
+  listSearchSources: () => Promise<SearchSourceConfig[]>;
+  upsertSearchSource: (source: Omit<SearchSourceConfig, 'updatedAt'>) => Promise<SearchSourceConfig>;
+  deleteSearchSource: (id: string) => Promise<boolean>;
+  openSourceUrl: (payload: OpenSourceUrlRequest) => Promise<{ ok: boolean; error?: string }>;
 }
 
 declare global {

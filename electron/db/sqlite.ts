@@ -6,6 +6,10 @@ import type {
   CanonicalAlias,
   CollectionModification,
   CollectionRecord,
+  SearchSourceCategory,
+  SearchSourceConfig,
+  SearchSourceEngine,
+  SourceOpenMode,
   ThemePreference,
   TransferMode,
 } from '../../src/types/epub.ts';
@@ -14,6 +18,100 @@ export const DEFAULT_NAS_INGEST_PATH =
   '\\\\192.168.31.13\\docker\\calibre-web-automated\\ingest';
 
 export const DEFAULT_RENAME_TEMPLATE = '{author} - {series_part}{title}.epub';
+
+export const KOBO_STORE_SOURCE_ID = 'kobo-store';
+
+export const DEFAULT_SEARCH_SOURCES: Array<Omit<SearchSourceConfig, 'updatedAt'>> = [
+  {
+    id: KOBO_STORE_SOURCE_ID,
+    name: 'Kobo Store',
+    category: 'store',
+    engine: 'html_scrape',
+    baseUrl: 'https://www.kobo.com/ww/es',
+    searchUrlTemplate: 'https://www.kobo.com/ww/es/search?query={query}',
+    enabled: true,
+    sortOrder: 1,
+    openMode: 'embedded',
+    isOfficialKobo: true,
+  },
+  {
+    id: 'apple-books',
+    name: 'Apple Books',
+    category: 'store',
+    engine: 'apple_api',
+    baseUrl: 'https://books.apple.com',
+    searchUrlTemplate: 'https://books.apple.com/search?term={query}',
+    enabled: true,
+    sortOrder: 2,
+    openMode: 'external',
+  },
+  {
+    id: 'google-play-books',
+    name: 'Google Play Books',
+    category: 'store',
+    engine: 'google_api',
+    baseUrl: 'https://play.google.com/store/books',
+    searchUrlTemplate: 'https://play.google.com/store/search?q={query}&c=books',
+    enabled: true,
+    sortOrder: 3,
+    openMode: 'external',
+  },
+  {
+    id: 'buscalibre-cl',
+    name: 'Buscalibre Chile',
+    category: 'store',
+    engine: 'manual_search',
+    baseUrl: 'https://www.buscalibre.cl',
+    searchUrlTemplate: 'https://www.buscalibre.cl/libros/search?q={query}',
+    enabled: true,
+    sortOrder: 4,
+    openMode: 'external',
+  },
+  {
+    id: 'amazon-kindle',
+    name: 'Amazon',
+    category: 'store',
+    engine: 'manual_search',
+    baseUrl: 'https://www.amazon.com',
+    searchUrlTemplate: 'https://www.amazon.com/s?k={query}&i=digital-text',
+    enabled: true,
+    sortOrder: 5,
+    openMode: 'external',
+  },
+  {
+    id: 'internet-archive',
+    name: 'Internet Archive',
+    category: 'repository',
+    engine: 'archive_api',
+    baseUrl: 'https://archive.org/details/texts',
+    searchUrlTemplate: 'https://archive.org/advancedsearch.php?q={query}&output=json',
+    enabled: true,
+    sortOrder: 10,
+    openMode: 'external',
+  },
+  {
+    id: 'open-library',
+    name: 'Open Library',
+    category: 'repository',
+    engine: 'openlibrary_api',
+    baseUrl: 'https://openlibrary.org',
+    searchUrlTemplate: 'https://openlibrary.org/search.json?q={query}',
+    enabled: true,
+    sortOrder: 11,
+    openMode: 'external',
+  },
+  {
+    id: 'project-gutenberg',
+    name: 'Proyecto Gutenberg',
+    category: 'repository',
+    engine: 'gutendex_api',
+    baseUrl: 'https://www.gutenberg.org',
+    searchUrlTemplate: 'https://gutendex.com/books/?search={query}',
+    enabled: true,
+    sortOrder: 12,
+    openMode: 'external',
+  },
+];
 
 export function normalizeLookupKey(value: string): string {
   return value
@@ -86,6 +184,19 @@ interface CollectionRow {
   modifications_json: string;
 }
 
+interface SearchSourceRow {
+  id: string;
+  name: string;
+  category: string;
+  engine: string;
+  base_url: string;
+  search_url_template: string;
+  enabled: number;
+  sort_order: number;
+  open_mode: string;
+  updated_at: string;
+}
+
 export class EpubPrepDatabase {
   private readonly db: Database.Database;
   private readonly defaultBackupDir: string;
@@ -107,7 +218,9 @@ export class EpubPrepDatabase {
     this.db.pragma('journal_mode = WAL');
     this.db.pragma('foreign_keys = ON');
     this.initializeSchema();
+    this.migrateSearchSourcesTable();
     this.seedDefaultSettings();
+    this.seedDefaultSearchSources();
   }
 
   private initializeSchema(): void {
@@ -163,7 +276,99 @@ export class EpubPrepDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_collection_history_sent_at
         ON collection_history(sent_to_nas_at DESC);
+
+      CREATE TABLE IF NOT EXISTS search_sources (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        category TEXT NOT NULL DEFAULT 'repository',
+        engine TEXT NOT NULL DEFAULT 'manual_search',
+        base_url TEXT NOT NULL,
+        search_url_template TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        sort_order INTEGER NOT NULL DEFAULT 50,
+        open_mode TEXT NOT NULL DEFAULT 'external',
+        updated_at TEXT NOT NULL
+      );
     `);
+  }
+
+  /**
+   * Safe idempotent migration for pre-existing databases: adds sort_order / open_mode if missing
+   * and ensures Kobo Store stays fixed at sort_order = 1 with html_scrape engine.
+   */
+  private migrateSearchSourcesTable(): void {
+    const columns = this.db.pragma('table_info(search_sources)') as Array<{ name: string }>;
+    const colNames = new Set(columns.map((c) => c.name));
+
+    if (!colNames.has('sort_order')) {
+      this.db.exec(`ALTER TABLE search_sources ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 50`);
+    }
+    if (!colNames.has('open_mode')) {
+      this.db.exec(`ALTER TABLE search_sources ADD COLUMN open_mode TEXT NOT NULL DEFAULT 'external'`);
+    }
+
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_search_sources_order
+        ON search_sources(category, sort_order ASC);
+    `);
+
+    const now = new Date().toISOString();
+    // Ensure Kobo Store priority = 1 & html_scrape engine on migrated DBs
+    this.db
+      .prepare(
+        `UPDATE search_sources
+         SET sort_order = 1,
+             category = 'store',
+             engine = CASE WHEN engine = 'manual_search' THEN 'html_scrape' ELSE engine END,
+             updated_at = ?
+         WHERE id = ?`
+      )
+      .run(now, KOBO_STORE_SOURCE_ID);
+
+    // Ensure no other store claims sort_order <= 1
+    this.db
+      .prepare(
+        `UPDATE search_sources
+         SET sort_order = 2
+         WHERE category = 'store' AND id != ? AND sort_order <= 1`
+      )
+      .run(KOBO_STORE_SOURCE_ID);
+  }
+
+  private seedDefaultSearchSources(): void {
+    const now = new Date().toISOString();
+    const stmt = this.db.prepare(
+      `INSERT OR IGNORE INTO search_sources (
+         id,
+         name,
+         category,
+         engine,
+         base_url,
+         search_url_template,
+         enabled,
+         sort_order,
+         open_mode,
+         updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+
+    const tx = this.db.transaction(() => {
+      for (const src of DEFAULT_SEARCH_SOURCES) {
+        stmt.run(
+          src.id,
+          src.name,
+          src.category,
+          src.engine,
+          src.baseUrl,
+          src.searchUrlTemplate,
+          src.enabled ? 1 : 0,
+          src.sortOrder,
+          src.openMode,
+          now
+        );
+      }
+    });
+    tx();
   }
 
   private seedDefaultSettings(): void {
@@ -535,6 +740,130 @@ export class EpubPrepDatabase {
 
   public deleteCollectionRecord(id: number): boolean {
     const info = this.db.prepare(`DELETE FROM collection_history WHERE id = ?`).run(id);
+    return info.changes > 0;
+  }
+
+  private mapSearchSourceRow(row: SearchSourceRow): SearchSourceConfig {
+    const category: SearchSourceCategory = row.category === 'store' ? 'store' : 'repository';
+    const validEngines: SearchSourceEngine[] = [
+      'html_scrape',
+      'apple_api',
+      'google_api',
+      'archive_api',
+      'openlibrary_api',
+      'gutendex_api',
+      'manual_search',
+    ];
+    const engine: SearchSourceEngine = validEngines.includes(row.engine as SearchSourceEngine)
+      ? (row.engine as SearchSourceEngine)
+      : 'manual_search';
+    const openMode: SourceOpenMode = row.open_mode === 'embedded' ? 'embedded' : 'external';
+    const isOfficialKobo = row.id === KOBO_STORE_SOURCE_ID;
+
+    return {
+      id: row.id,
+      name: row.name,
+      category,
+      engine,
+      baseUrl: row.base_url,
+      searchUrlTemplate: row.search_url_template,
+      enabled: row.enabled !== 0,
+      sortOrder: isOfficialKobo ? 1 : row.sort_order,
+      openMode,
+      isOfficialKobo,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  public listSearchSources(): SearchSourceConfig[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM search_sources
+         ORDER BY
+           CASE WHEN category = 'store' THEN 0 ELSE 1 END ASC,
+           CASE WHEN id = ? THEN 0 ELSE 1 END ASC,
+           sort_order ASC,
+           name COLLATE NOCASE ASC`
+      )
+      .all(KOBO_STORE_SOURCE_ID) as SearchSourceRow[];
+
+    return rows.map((r) => this.mapSearchSourceRow(r));
+  }
+
+  public upsertSearchSource(
+    input: Omit<SearchSourceConfig, 'updatedAt'>
+  ): SearchSourceConfig {
+    const cleanId = input.id.trim().toLowerCase().replace(/[^a-z0-9-_]/g, '-');
+    const cleanName = input.name.trim();
+    const cleanBaseUrl = input.baseUrl.trim();
+    const cleanTemplate = input.searchUrlTemplate.trim();
+
+    if (!cleanId || !cleanName || !cleanBaseUrl || !cleanTemplate) {
+      throw new Error('Completa el identificador, nombre, URL base y plantilla de búsqueda.');
+    }
+
+    const isOfficialKobo = cleanId === KOBO_STORE_SOURCE_ID;
+    const category: SearchSourceCategory = isOfficialKobo
+      ? 'store'
+      : input.category === 'store'
+        ? 'store'
+        : 'repository';
+    const sortOrder = isOfficialKobo
+      ? 1
+      : Math.max(category === 'store' ? 2 : 10, Math.floor(Number(input.sortOrder) || 50));
+    const openMode: SourceOpenMode = input.openMode === 'embedded' ? 'embedded' : 'external';
+    const now = new Date().toISOString();
+
+    this.db
+      .prepare(
+        `INSERT INTO search_sources (
+           id,
+           name,
+           category,
+           engine,
+           base_url,
+           search_url_template,
+           enabled,
+           sort_order,
+           open_mode,
+           updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           category = excluded.category,
+           engine = excluded.engine,
+           base_url = excluded.base_url,
+           search_url_template = excluded.search_url_template,
+           enabled = excluded.enabled,
+           sort_order = excluded.sort_order,
+           open_mode = excluded.open_mode,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        cleanId,
+        cleanName,
+        category,
+        input.engine,
+        cleanBaseUrl,
+        cleanTemplate,
+        input.enabled ? 1 : 0,
+        sortOrder,
+        openMode,
+        now
+      );
+
+    const row = this.db
+      .prepare(`SELECT * FROM search_sources WHERE id = ?`)
+      .get(cleanId) as SearchSourceRow;
+
+    return this.mapSearchSourceRow(row);
+  }
+
+  public deleteSearchSource(id: string): boolean {
+    if (id === KOBO_STORE_SOURCE_ID) {
+      return false;
+    }
+    const info = this.db.prepare(`DELETE FROM search_sources WHERE id = ?`).run(id);
     return info.changes > 0;
   }
 

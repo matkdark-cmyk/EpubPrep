@@ -7,6 +7,7 @@ import type {
   ProviderCoverCandidate,
   ProviderName,
   ProviderSearchStatus,
+  SeriesOrderSource,
 } from '../../src/types/epub.ts';
 import type { EpubPrepDatabase } from '../db/sqlite.ts';
 import { queryAllProviders } from '../providers/index.ts';
@@ -312,6 +313,33 @@ export function extractSeriesFromText(rawText: string): SeriesExtractionResult {
     }
   }
 
+  // 4. Prequel explicit markers: "Precuela de <Serie>", "(<Serie> - Precuela)", "Prequel to <Series>"
+  if (!seriesIndex) {
+    const prequelWithSeries = working.match(
+      /(?:\(|\[|\s*[-–—:,]\s*|^)\s*(?:una\s+|la\s+)?(?:precuela|prequel)\s+(?:de|a|to|of)\s+(?:la\s+(?:trilog[íi]a|saga|serie)\s+)?([^()[\]\-–—:,]{3,70}?)\s*[\])]?\s*$/i
+    );
+    if (prequelWithSeries) {
+      const candidateSeries = cleanJunkTags(prequelWithSeries[1]);
+      if (candidateSeries.length >= 3) {
+        series = series ?? candidateSeries;
+        seriesIndex = '0.5';
+        working = working.slice(0, prequelWithSeries.index);
+      }
+    } else {
+      const bracketPrequel = working.match(
+        /[\[(]\s*([^[\]()\-–—:]{3,70}?)\s*[-–—:,]\s*(?:precuela|prequel)\s*[\])]/i
+      );
+      if (bracketPrequel) {
+        const candidateSeries = cleanJunkTags(bracketPrequel[1]);
+        if (candidateSeries.length >= 3) {
+          series = series ?? candidateSeries;
+          seriesIndex = '0.5';
+          working = working.replace(bracketPrequel[0], ' ');
+        }
+      }
+    }
+  }
+
   const cleanTitle = collapseSpaces(
     working.replace(/^[\s\-–—:,]+/, '').replace(/[\s\-–—:,]+$/, '')
   );
@@ -399,7 +427,17 @@ function getProviderLabel(provider: ProviderName): string {
       return 'Google Books';
     case 'openLibrary':
       return 'Open Library';
+    case 'wikidata':
+      return 'Wikidata';
   }
+}
+
+function parseYearFromDate(raw: string | null | undefined): number | null {
+  if (!raw) return null;
+  const match = raw.match(/\b(1[4-9]\d{2}|20\d{2})\b/);
+  if (!match) return null;
+  const year = Number.parseInt(match[1], 10);
+  return Number.isFinite(year) ? year : null;
 }
 
 function isExpandedVersionOfInitials(shortAuthor: string, fullAuthor: string): boolean {
@@ -507,11 +545,96 @@ export function buildBookNormalizationProposal(
   const appleMatches = matches.filter((m) => m.provider === 'appleBooks');
   const googleMatches = matches.filter((m) => m.provider === 'googleBooks');
   const openLibMatches = matches.filter((m) => m.provider === 'openLibrary');
+  const wikidataMatches = matches.filter((m) => m.provider === 'wikidata');
 
   const bestGoogle = googleMatches[0];
   const bestApple = appleMatches[0];
   const bestOpenLib = openLibMatches[0];
+  const bestWikidata = wikidataMatches[0];
   const bestOverall = [...matches].sort((a, b) => b.score - a.score)[0];
+
+  // Priority 1b: Check provider title/subtitle for explicit series/index markers (e.g. "(Los juegos del hambre 1)", "Libro 2", "Precuela de...")
+  let seriesOrderSource: SeriesOrderSource = detectedSeriesIndex ? 'explicit' : 'none';
+  let seriesIndexSourceTag: FieldSuggestion['source'] = 'normalizer';
+  let seriesIndexReason = 'Índice de serie extraído o normalizado automáticamente';
+  let seriesSourceTag: FieldSuggestion['source'] = canonicalSeries ? 'sqlite' : 'normalizer';
+  let seriesReason = canonicalSeries
+    ? 'Serie unificada desde tu diccionario canónico SQLite'
+    : 'Serie detectada automáticamente desde el título o nombre de archivo';
+
+  if (!detectedSeriesIndex) {
+    const rawProviderTexts: Array<{ text: string; provider: ProviderName } | null> = [
+      bestGoogle?.subtitle ? { text: bestGoogle.subtitle, provider: 'googleBooks' } : null,
+      bestGoogle?.title ? { text: bestGoogle.title, provider: 'googleBooks' } : null,
+      bestApple?.title ? { text: bestApple.title, provider: 'appleBooks' } : null,
+    ];
+    const providerTexts = rawProviderTexts.filter(
+      (entry): entry is { text: string; provider: ProviderName } => entry !== null
+    );
+
+    for (const entry of providerTexts) {
+      const fromProv = extractSeriesFromText(entry.text);
+      if (fromProv.seriesIndex) {
+        detectedSeriesIndex = fromProv.seriesIndex;
+        if (!detectedSeries && fromProv.series) {
+          detectedSeries = fromProv.series;
+          if (deps.db) {
+            canonicalSeries = deps.db.resolveCanonicalSeries(detectedSeries);
+            if (canonicalSeries) appliedCanonicalSeries = true;
+          }
+          seriesSourceTag = canonicalSeries ? 'sqlite' : entry.provider;
+          seriesReason = canonicalSeries
+            ? 'Serie unificada desde tu diccionario canónico SQLite'
+            : `Serie detectada en el subtítulo de ${getProviderLabel(entry.provider)}`;
+        }
+        seriesOrderSource = 'providerSubtitle';
+        seriesIndexSourceTag = entry.provider;
+        seriesIndexReason = `Índice explícito detectado en ${getProviderLabel(entry.provider)}`;
+        break;
+      }
+    }
+  }
+
+  // Priority 2: Wikidata P179 (series) + P1545 (series ordinal)
+  if (!detectedSeriesIndex && bestWikidata?.seriesIndex) {
+    detectedSeriesIndex = normalizeSeriesIndex(bestWikidata.seriesIndex);
+    if (detectedSeriesIndex) {
+      seriesOrderSource = 'wikidata';
+      seriesIndexSourceTag = 'wikidata';
+      seriesIndexReason = 'Orden oficial de la saga obtenido desde Wikidata (P179 / P1545)';
+    }
+  }
+  if (!detectedSeries && bestWikidata?.series) {
+    detectedSeries = cleanJunkTags(bestWikidata.series);
+    if (deps.db && detectedSeries) {
+      canonicalSeries = deps.db.resolveCanonicalSeries(detectedSeries);
+      if (canonicalSeries) appliedCanonicalSeries = true;
+    }
+    seriesSourceTag = canonicalSeries ? 'sqlite' : 'wikidata';
+    seriesReason = canonicalSeries
+      ? 'Serie unificada desde tu diccionario canónico SQLite'
+      : 'Saga identificada desde Wikidata (P179)';
+  }
+
+  // Priority 3: First publish year (Open Library first_publish_year -> Wikidata P577 -> earliest provider/book year)
+  const candidateYears = [
+    bestOpenLib?.firstPublishYear ?? null,
+    bestWikidata?.firstPublishYear ?? null,
+    parseYearFromDate(bestOpenLib?.date),
+    parseYearFromDate(bestWikidata?.date),
+    parseYearFromDate(bestGoogle?.date),
+    parseYearFromDate(bestApple?.date),
+    parseYearFromDate(book.date),
+  ].filter((y): y is number => typeof y === 'number' && y >= 1400 && y <= 2100);
+
+  const firstPublishYear =
+    bestOpenLib?.firstPublishYear ??
+    bestWikidata?.firstPublishYear ??
+    (candidateYears.length > 0 ? Math.min(...candidateYears) : null);
+
+  if (seriesOrderSource === 'none' && firstPublishYear !== null) {
+    seriesOrderSource = 'publishYear';
+  }
 
   const currentTitleLanguage = detectLanguage(book.title, book.language);
   const currentDescriptionLanguage = detectLanguage(book.description, book.language);
@@ -617,10 +740,10 @@ export function buildBookNormalizationProposal(
       field: 'series',
       currentValue: book.series ?? '',
       proposedValue: finalSeries,
-      source: canonicalSeries ? 'sqlite' : 'normalizer',
+      source: canonicalSeries ? 'sqlite' : seriesSourceTag,
       reason: canonicalSeries
         ? 'Serie unificada desde tu diccionario canónico SQLite'
-        : 'Serie detectada automáticamente desde el título o nombre de archivo',
+        : seriesReason,
     });
   }
 
@@ -630,8 +753,8 @@ export function buildBookNormalizationProposal(
       field: 'seriesIndex',
       currentValue: book.seriesIndex ?? '',
       proposedValue: detectedSeriesIndex,
-      source: 'normalizer',
-      reason: 'Índice de serie extraído o normalizado automáticamente',
+      source: seriesIndexSourceTag,
+      reason: seriesIndexReason,
     });
   }
 
@@ -699,16 +822,18 @@ export function buildBookNormalizationProposal(
     }
   }
 
-  // --- DATE proposal ---
+  // --- DATE proposal (prefer firstPublishYear from Open Library / Wikidata when original date is empty) ---
   if (!book.date.trim()) {
-    const dateCand = [bestGoogle, bestApple, bestOpenLib].find((m) => Boolean(m?.date));
+    const dateCand = [bestOpenLib, bestWikidata, bestGoogle, bestApple].find((m) =>
+      Boolean(m?.date)
+    );
     if (dateCand?.date) {
       suggestions.push({
         field: 'date',
         currentValue: book.date,
         proposedValue: dateCand.date,
         source: dateCand.provider,
-        reason: `Fecha de publicación obtenida desde ${getProviderLabel(dateCand.provider)}`,
+        reason: `Año/fecha de primera publicación obtenida desde ${getProviderLabel(dateCand.provider)}`,
       });
     }
   }
@@ -767,6 +892,8 @@ export function buildBookNormalizationProposal(
     cleanedAuthor: canonicalAuthor ?? cleanedAuthor,
     detectedSeries: finalSeries,
     detectedSeriesIndex,
+    firstPublishYear,
+    seriesOrderSource,
     currentTitleLanguage,
     currentDescriptionLanguage,
     suggestions,

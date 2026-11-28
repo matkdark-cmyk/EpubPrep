@@ -22,7 +22,8 @@ import { BookTable } from './components/BookTable.tsx';
 import { CollectionView } from './components/CollectionView.tsx';
 import { CoverPicker } from './components/CoverPicker.tsx';
 import { ExportModal } from './components/ExportModal.tsx';
-import { SettingsModal } from './components/SettingsModal.tsx';
+import { MissingBooksPanel } from './components/MissingBooksPanel.tsx';
+import { SettingsModal, type SettingsModalTab } from './components/SettingsModal.tsx';
 import { UpdateModal } from './components/UpdateModal.tsx';
 import { readBrowserEpubFiles } from './lib/browserEpubReader.ts';
 import {
@@ -36,10 +37,21 @@ import {
   revertFieldToOriginal,
   type SequenceSortMode,
 } from './lib/reviewHelpers.ts';
-import { autoOrganizeBooksAndDrafts } from './lib/seriesGrouping.ts';
+import {
+  autoOrganizeBooksAndDrafts,
+  detectDuplicateBooks,
+  normalizeSeriesCapitalization,
+  parseNumericIndex,
+  renumberBlockByCurrentOrder,
+  unifyBlockSeriesName,
+  type BlockSortMode,
+  type BookBlock,
+} from './lib/seriesGrouping.ts';
 import type {
   AppSettings,
   AppUpdateState,
+  AvailabilityMatch,
+  BookAvailabilityResult,
   BookDraft,
   BookNormalizationProposal,
   CanonicalAlias,
@@ -50,9 +62,14 @@ import type {
   ExportBookRequest,
   ExportProgressEvent,
   FieldSuggestion,
+  MissingBookItem,
+  OpenSourceUrlRequest,
   ProposalFieldName,
   ScanResult,
+  SearchSourceConfig,
   SelectedCoverDraft,
+  SeriesCompletenessResult,
+  SeriesOwnedBookInput,
   WorkspaceSessionSnapshot,
 } from './types/epub.ts';
 
@@ -71,6 +88,122 @@ const DEFAULT_BROWSER_SETTINGS: AppSettings = {
   watchDownloadsDir: '',
   autoNormalizeDetected: true,
 };
+
+const DEFAULT_BROWSER_SEARCH_SOURCES: SearchSourceConfig[] = [
+  {
+    id: 'kobo-store',
+    name: 'Kobo Store',
+    category: 'store',
+    engine: 'html_scrape',
+    baseUrl: 'https://www.kobo.com/ww/es',
+    searchUrlTemplate: 'https://www.kobo.com/ww/es/search?query={query}',
+    enabled: true,
+    sortOrder: 1,
+    openMode: 'embedded',
+    isOfficialKobo: true,
+    updatedAt: '',
+  },
+  {
+    id: 'apple-books',
+    name: 'Apple Books',
+    category: 'store',
+    engine: 'apple_api',
+    baseUrl: 'https://books.apple.com',
+    searchUrlTemplate: 'https://books.apple.com/search?term={query}',
+    enabled: true,
+    sortOrder: 2,
+    openMode: 'external',
+    updatedAt: '',
+  },
+  {
+    id: 'google-play-books',
+    name: 'Google Play Books',
+    category: 'store',
+    engine: 'google_api',
+    baseUrl: 'https://play.google.com/store/books',
+    searchUrlTemplate: 'https://play.google.com/store/search?q={query}&c=books',
+    enabled: true,
+    sortOrder: 3,
+    openMode: 'external',
+    updatedAt: '',
+  },
+  {
+    id: 'buscalibre-cl',
+    name: 'Buscalibre Chile',
+    category: 'store',
+    engine: 'manual_search',
+    baseUrl: 'https://www.buscalibre.cl',
+    searchUrlTemplate: 'https://www.buscalibre.cl/libros/search?q={query}',
+    enabled: true,
+    sortOrder: 4,
+    openMode: 'external',
+    updatedAt: '',
+  },
+  {
+    id: 'amazon-kindle',
+    name: 'Amazon',
+    category: 'store',
+    engine: 'manual_search',
+    baseUrl: 'https://www.amazon.com',
+    searchUrlTemplate: 'https://www.amazon.com/s?k={query}&i=digital-text',
+    enabled: true,
+    sortOrder: 5,
+    openMode: 'external',
+    updatedAt: '',
+  },
+  {
+    id: 'internet-archive',
+    name: 'Internet Archive',
+    category: 'repository',
+    engine: 'archive_api',
+    baseUrl: 'https://archive.org/details/texts',
+    searchUrlTemplate: 'https://archive.org/search?query={query}',
+    enabled: true,
+    sortOrder: 10,
+    openMode: 'external',
+    updatedAt: '',
+  },
+  {
+    id: 'open-library',
+    name: 'Open Library',
+    category: 'repository',
+    engine: 'openlibrary_api',
+    baseUrl: 'https://openlibrary.org',
+    searchUrlTemplate: 'https://openlibrary.org/search?q={query}',
+    enabled: true,
+    sortOrder: 11,
+    openMode: 'external',
+    updatedAt: '',
+  },
+  {
+    id: 'project-gutenberg',
+    name: 'Proyecto Gutenberg',
+    category: 'repository',
+    engine: 'gutendex_api',
+    baseUrl: 'https://www.gutenberg.org',
+    searchUrlTemplate: 'https://www.gutenberg.org/ebooks/search/?query={query}',
+    enabled: true,
+    sortOrder: 12,
+    openMode: 'external',
+    updatedAt: '',
+  },
+];
+
+function sortSearchSourcesList(sources: SearchSourceConfig[]): SearchSourceConfig[] {
+  return [...sources]
+    .map((src) =>
+      src.id === 'kobo-store'
+        ? { ...src, sortOrder: 1, category: 'store' as const, isOfficialKobo: true }
+        : src
+    )
+    .sort((a, b) => {
+      if (a.category !== b.category) return a.category === 'store' ? -1 : 1;
+      if (a.id === 'kobo-store') return -1;
+      if (b.id === 'kobo-store') return 1;
+      if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
+      return a.name.localeCompare(b.name, 'es');
+    });
+}
 
 function getInitialTheme(): ThemeMode {
   try {
@@ -101,6 +234,9 @@ export default function App() {
   const [settings, setSettings] = useState<AppSettings>(loadBrowserSettings);
   const [canonicalAuthors, setCanonicalAuthors] = useState<CanonicalAlias[]>([]);
   const [canonicalSeries, setCanonicalSeries] = useState<CanonicalAlias[]>([]);
+  const [searchSources, setSearchSources] = useState<SearchSourceConfig[]>(
+    DEFAULT_BROWSER_SEARCH_SOURCES
+  );
 
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('editor');
   const [viewMode, setViewMode] = useState<BookViewMode>('grouped');
@@ -110,9 +246,23 @@ export default function App() {
   const [draftsById, setDraftsById] = useState<Record<string, BookDraft>>({});
   const [proposalsById, setProposalsById] = useState<Record<string, BookNormalizationProposal>>({});
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [blockSortModes, setBlockSortModes] = useState<Record<string, BlockSortMode>>({});
 
   const [coverPickerBookId, setCoverPickerBookId] = useState<string | null>(null);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsModalTab>('paths');
+
+  // Missing books & availability finder modal state
+  const [activeMissingBlock, setActiveMissingBlock] = useState<BookBlock | null>(null);
+  const [completenessByBlockId, setCompletenessByBlockId] = useState<
+    Record<string, SeriesCompletenessResult>
+  >({});
+  const [isCheckingMissingSeries, setIsCheckingMissingSeries] = useState(false);
+  const [missingSeriesError, setMissingSeriesError] = useState<string | null>(null);
+  const [availabilityByBookId, setAvailabilityByBookId] = useState<
+    Record<string, BookAvailabilityResult>
+  >({});
+  const [loadingAvailabilityIds, setLoadingAvailabilityIds] = useState<Set<string>>(new Set());
 
   // Step 4: Export modal & live batch progress state
   const [exportItems, setExportItems] = useState<ExportBookRequest[] | null>(null);
@@ -148,10 +298,12 @@ export default function App() {
   const booksRef = useRef<EpubBook[]>(books);
   const draftsRef = useRef<Record<string, BookDraft>>(draftsById);
   const proposalsRef = useRef<Record<string, BookNormalizationProposal>>(proposalsById);
+  const blockSortModesRef = useRef<Record<string, BlockSortMode>>(blockSortModes);
 
   booksRef.current = books;
   draftsRef.current = draftsById;
   proposalsRef.current = proposalsById;
+  blockSortModesRef.current = blockSortModes;
 
   const theme = settings.theme;
 
@@ -202,15 +354,29 @@ export default function App() {
       window.epubPrep.getUpdateState(),
       window.epubPrep.loadSessionSnapshot(),
       window.epubPrep.listCollectionHistory(),
+      window.epubPrep.listSearchSources(),
     ])
-      .then(async ([savedSettings, authors, series, version, currentUpdate, restored, history]) => {
-        if (!active) return;
-        setSettings(savedSettings);
-        setCanonicalAuthors(authors);
-        setCanonicalSeries(series);
-        setAppVersion(version);
-        setUpdateState(currentUpdate);
-        setCollectionRecords(history);
+      .then(
+        async ([
+          savedSettings,
+          authors,
+          series,
+          version,
+          currentUpdate,
+          restored,
+          history,
+          sources,
+        ]) => {
+          if (!active) return;
+          setSettings(savedSettings);
+          setCanonicalAuthors(authors);
+          setCanonicalSeries(series);
+          setAppVersion(version);
+          setUpdateState(currentUpdate);
+          setCollectionRecords(history);
+          if (sources.length > 0) {
+            setSearchSources(sortSearchSourcesList(sources));
+          }
 
         let restoredBooksCount = 0;
         let restoredDraftsCount = 0;
@@ -453,6 +619,218 @@ export default function App() {
     setCanonicalSeries((prev) => prev.filter((item) => item.id !== id));
   }, []);
 
+  const handleUpsertSearchSource = useCallback(
+    async (source: Omit<SearchSourceConfig, 'updatedAt'>) => {
+      if (window.epubPrep) {
+        await window.epubPrep.upsertSearchSource(source);
+        const refreshed = await window.epubPrep.listSearchSources();
+        setSearchSources(sortSearchSourcesList(refreshed));
+        return;
+      }
+      setSearchSources((prev) => {
+        const filtered = prev.filter((item) => item.id !== source.id);
+        return sortSearchSourcesList([
+          ...filtered,
+          { ...source, updatedAt: new Date().toISOString() },
+        ]);
+      });
+    },
+    []
+  );
+
+  const handleDeleteSearchSource = useCallback(async (id: string) => {
+    if (id === 'kobo-store') return;
+    if (window.epubPrep) {
+      await window.epubPrep.deleteSearchSource(id);
+      const refreshed = await window.epubPrep.listSearchSources();
+      setSearchSources(sortSearchSourcesList(refreshed));
+      return;
+    }
+    setSearchSources((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const handleOpenSourceUrl = useCallback((payload: OpenSourceUrlRequest) => {
+    if (window.epubPrep) {
+      void window.epubPrep.openSourceUrl(payload);
+    }
+  }, []);
+
+  const handleFindAvailability = useCallback(
+    async (missingBook: MissingBookItem, forceRefresh = false) => {
+      setLoadingAvailabilityIds((prev) => {
+        const next = new Set(prev);
+        next.add(missingBook.id);
+        return next;
+      });
+      try {
+        if (window.epubPrep) {
+          const result = await window.epubPrep.findBookAvailability({
+            title: missingBook.title,
+            author: missingBook.author,
+            series: missingBook.seriesName,
+            forceRefresh,
+          });
+          setAvailabilityByBookId((prev) => ({
+            ...prev,
+            [missingBook.id]: result,
+          }));
+          return;
+        }
+
+        // Browser preview fallback: build direct search links respecting Kobo #1 priority
+        const queryStr = [missingBook.title, missingBook.author].filter(Boolean).join(' ').trim();
+        const encoded = encodeURIComponent(queryStr);
+        const enabledSources = sortSearchSourcesList(searchSources).filter((s) => s.enabled);
+
+        const toFallbackMatch = (src: SearchSourceConfig): AvailabilityMatch => {
+          const isKobo = src.id === 'kobo-store' || Boolean(src.isOfficialKobo);
+          const url = src.searchUrlTemplate.replace(/\{query\}/g, encoded);
+          return {
+            sourceId: src.id,
+            sourceName: src.name,
+            category: src.category,
+            engine: src.engine,
+            sortOrder: isKobo ? 1 : src.sortOrder,
+            openMode: src.openMode,
+            isOfficialKobo: isKobo,
+            status: 'manual_search',
+            matchedTitle: missingBook.title,
+            matchedAuthor: missingBook.author || undefined,
+            url,
+            ctaLabel: isKobo
+              ? 'Comprar en Kobo'
+              : src.category === 'store'
+                ? 'Buscar en tienda'
+                : 'Buscar en catálogo',
+            badgeLabel: isKobo ? 'Tienda oficial Kobo' : undefined,
+            note: isKobo
+              ? 'Búsqueda directa en Kobo Store (modo vista previa web).'
+              : 'Búsqueda directa en el catálogo configurado.',
+          };
+        };
+
+        const stores = enabledSources
+          .filter((s) => s.category === 'store')
+          .map(toFallbackMatch);
+        const repositories = enabledSources
+          .filter((s) => s.category === 'repository')
+          .map(toFallbackMatch);
+
+        setAvailabilityByBookId((prev) => ({
+          ...prev,
+          [missingBook.id]: {
+            queryTitle: missingBook.title,
+            queryAuthor: missingBook.author,
+            stores,
+            repositories,
+            searchedAt: new Date().toISOString(),
+            fromCache: false,
+          },
+        }));
+      } finally {
+        setLoadingAvailabilityIds((prev) => {
+          const next = new Set(prev);
+          next.delete(missingBook.id);
+          return next;
+        });
+      }
+    },
+    [searchSources]
+  );
+
+  const runSeriesCompletenessCheck = useCallback(
+    async (block: BookBlock) => {
+      setIsCheckingMissingSeries(true);
+      setMissingSeriesError(null);
+      try {
+        const ownedBooks: SeriesOwnedBookInput[] = block.books.map((book) => {
+          const draft = draftsRef.current[book.id];
+          return {
+            bookId: book.id,
+            title: draft?.title || book.title,
+            author: draft?.author || book.authorDisplay,
+            seriesIndex: draft?.seriesIndex || book.seriesIndex,
+          };
+        });
+
+        let result: SeriesCompletenessResult;
+        if (window.epubPrep) {
+          result = await window.epubPrep.checkSeriesCompleteness({
+            seriesName: block.title,
+            authors: block.authors,
+            ownedBooks,
+          });
+        } else {
+          // Browser preview fallback: local numeric gap detection
+          const ints = new Set<number>();
+          for (const owned of ownedBooks) {
+            const num = parseNumericIndex(owned.seriesIndex);
+            if (num !== null && Number.isInteger(num) && num >= 1 && num <= 40) {
+              ints.add(num);
+            }
+          }
+          const missingBooks: MissingBookItem[] = [];
+          if (ints.size > 0) {
+            const maxInt = Math.max(...Array.from(ints));
+            for (let idx = 1; idx <= maxInt; idx += 1) {
+              if (!ints.has(idx)) {
+                missingBooks.push({
+                  id: `local-gap:${block.id}:${idx}`,
+                  seriesName: block.title,
+                  seriesIndex: String(idx),
+                  title: `${block.title} #${idx}`,
+                  author: block.authors[0] || '',
+                  publishYear: null,
+                  description: '',
+                  coverUrl: null,
+                  source: 'gap',
+                  reason: `Hueco numérico detectado entre los tomos cargados (falta el #${idx}).`,
+                });
+              }
+            }
+          }
+          result = {
+            seriesName: block.title,
+            totalKnownBooks: ints.size + missingBooks.length,
+            ownedCount: ownedBooks.length,
+            missingBooks,
+            sourcesConsulted: ['Detección local de huecos'],
+            checkedAt: new Date().toISOString(),
+            note: 'En vista previa web se muestran huecos numéricos locales; la consulta en línea a Wikidata, Open Library y Google Books se ejecuta en la app de escritorio Electron.',
+          };
+        }
+
+        setCompletenessByBlockId((prev) => ({
+          ...prev,
+          [block.id]: result,
+        }));
+
+        // Trigger background availability search for the first missing books right away
+        for (const item of result.missingBooks.slice(0, 3)) {
+          void handleFindAvailability(item, false);
+        }
+      } catch (error) {
+        setMissingSeriesError(
+          error instanceof Error
+            ? error.message
+            : 'No se pudo consultar el catálogo completo de la saga.'
+        );
+      } finally {
+        setIsCheckingMissingSeries(false);
+      }
+    },
+    [handleFindAvailability]
+  );
+
+  const handleOpenMissingBooks = useCallback(
+    (block: BookBlock) => {
+      setActiveMissingBlock(block);
+      setMissingSeriesError(null);
+      void runSeriesCompletenessCheck(block);
+    },
+    [runSeriesCompletenessCheck]
+  );
+
   const mergeScanResult = useCallback(
     (result: ScanResult, options?: { source?: 'manual' | 'watcher'; watchedDir?: string }) => {
       if (result.books.length > 0) {
@@ -471,7 +849,8 @@ export default function App() {
         const organized = autoOrganizeBooksAndDrafts(
           combined,
           draftsWithAll,
-          proposalsRef.current
+          proposalsRef.current,
+          blockSortModesRef.current
         );
         booksRef.current = organized.orderedBooks;
         draftsRef.current = organized.draftsById;
@@ -479,15 +858,24 @@ export default function App() {
         setBooks(organized.orderedBooks);
         setDraftsById(organized.draftsById);
 
+        const sagaSummaryText =
+          organized.sagaCount > 0
+            ? organized.unconfirmedSagaCount > 0
+              ? ` en ${organized.sagaCount} ${organized.sagaCount === 1 ? 'bloque de saga' : 'bloques de saga'} (${organized.unconfirmedSagaCount} con orden sin confirmar — revisa los índices)`
+              : ` en ${organized.sagaCount} ${organized.sagaCount === 1 ? 'bloque de saga ordenado' : 'bloques de saga ordenados'}`
+            : '';
+
         if (options?.source === 'watcher') {
           setNotice(
-            `Se ${result.books.length === 1 ? 'detectó 1 libro EPUB nuevo' : `detectaron ${result.books.length} libros EPUB nuevos`} en Descargas${organized.sagaCount > 0 ? ` y se organizaron automáticamente en ${organized.sagaCount} ${organized.sagaCount === 1 ? 'bloque de saga' : 'bloques de saga'}` : ''}. Revísalos antes de exportar al NAS.`
+            `Se ${result.books.length === 1 ? 'detectó 1 libro EPUB nuevo' : `detectaron ${result.books.length} libros EPUB nuevos`} en Descargas${sagaSummaryText}. Revísalos antes de exportar al NAS.`
           );
         } else {
           setActiveTab('editor');
           if (organized.sagaCount > 0) {
             setNotice(
-              `Libros separados y ordenados automáticamente en ${organized.sagaCount} ${organized.sagaCount === 1 ? 'bloque de saga' : 'bloques de saga'} para tu revisión final.`
+              organized.unconfirmedSagaCount > 0
+                ? `Libros separados${sagaSummaryText}. Usa «Buscar y normalizar», «Por fecha de publicación» o «Renumerar según orden actual» para confirmar el orden real.`
+                : `Libros separados y ordenados automáticamente${sagaSummaryText} para tu revisión final.`
             );
           }
         }
@@ -530,7 +918,8 @@ export default function App() {
             const organized = autoOrganizeBooksAndDrafts(
               booksRef.current,
               draftsRef.current,
-              mergedProposals
+              mergedProposals,
+              blockSortModesRef.current
             );
             booksRef.current = organized.orderedBooks;
             draftsRef.current = organized.draftsById;
@@ -540,7 +929,7 @@ export default function App() {
             const totalSuggestions = proposals.reduce((acc, p) => acc + p.suggestions.length, 0);
             const totalCovers = proposals.reduce((acc, p) => acc + p.coverCandidates.length, 0);
             setNotice(
-              `Descarga detectada (${payload.books.length} ${payload.books.length === 1 ? 'libro' : 'libros'}): ordenados automáticamente con ${totalSuggestions} ${totalSuggestions === 1 ? 'sugerencia' : 'sugerencias'} y ${totalCovers} ${totalCovers === 1 ? 'portada candidata' : 'portadas candidatas'} listas para tu revisión.`
+              `Descarga detectada (${payload.books.length} ${payload.books.length === 1 ? 'libro' : 'libros'}): ${totalSuggestions} ${totalSuggestions === 1 ? 'sugerencia' : 'sugerencias'} y ${totalCovers} ${totalCovers === 1 ? 'portada candidata' : 'portadas candidatas'} listas para revisión${organized.unconfirmedSagaCount > 0 ? ' (hay sagas con orden sin confirmar — revisa los índices)' : ''}.`
             );
           })
           .catch(() => {
@@ -657,7 +1046,7 @@ export default function App() {
 
     if (!window.epubPrep) {
       setNotice(
-        'Las consultas paralelas a Apple Books, Google Books, Open Library y el diccionario SQLite se ejecutan exclusivamente desde el proceso principal de Electron en escritorio.'
+        'Las consultas paralelas a Apple Books, Google Books, Open Library, Wikidata y el diccionario SQLite se ejecutan exclusivamente desde el proceso principal de Electron en escritorio.'
       );
       return;
     }
@@ -670,12 +1059,24 @@ export default function App() {
       for (const prop of proposals) {
         nextMap[prop.bookId] = prop;
       }
+      proposalsRef.current = nextMap;
       setProposalsById(nextMap);
+
+      const organized = autoOrganizeBooksAndDrafts(
+        booksRef.current,
+        draftsRef.current,
+        nextMap,
+        blockSortModesRef.current
+      );
+      booksRef.current = organized.orderedBooks;
+      draftsRef.current = organized.draftsById;
+      setBooks(organized.orderedBooks);
+      setDraftsById(organized.draftsById);
 
       const totalSuggestions = proposals.reduce((acc, p) => acc + p.suggestions.length, 0);
       const totalCovers = proposals.reduce((acc, p) => acc + p.coverCandidates.length, 0);
       setNotice(
-        `Análisis completado en ${proposals.length} ${proposals.length === 1 ? 'libro' : 'libros'}: ${totalSuggestions} ${totalSuggestions === 1 ? 'sugerencia' : 'sugerencias'} y ${totalCovers} ${totalCovers === 1 ? 'portada candidata' : 'portadas candidatas'}.`
+        `Análisis completado en ${proposals.length} ${proposals.length === 1 ? 'libro' : 'libros'}: ${totalSuggestions} ${totalSuggestions === 1 ? 'sugerencia' : 'sugerencias'} y ${totalCovers} ${totalCovers === 1 ? 'portada candidata' : 'portadas candidatas'}${organized.unconfirmedSagaCount > 0 ? `. Quedan ${organized.unconfirmedSagaCount} ${organized.unconfirmedSagaCount === 1 ? 'saga con orden sin confirmar' : 'sagas con orden sin confirmar'} — revisa los índices.` : '.'}`
       );
     } catch (error) {
       setErrors((prev) => [
@@ -694,7 +1095,7 @@ export default function App() {
 
   // Global drag & drop listener (disabled while modals are open)
   useEffect(() => {
-    if (coverPickerBookId || isSettingsOpen || exportItems) return;
+    if (coverPickerBookId || isSettingsOpen || exportItems || activeMissingBlock) return;
 
     const onDragEnter = (event: DragEvent) => {
       if (!event.dataTransfer?.types?.includes('Files')) return;
@@ -739,7 +1140,7 @@ export default function App() {
       window.removeEventListener('dragleave', onDragLeave);
       window.removeEventListener('drop', onDrop);
     };
-  }, [coverPickerBookId, exportItems, handleDroppedFiles, isSettingsOpen]);
+  }, [activeMissingBlock, coverPickerBookId, exportItems, handleDroppedFiles, isSettingsOpen]);
 
   // Step 3: Interactive Review Handlers
   const handleToggleSelect = useCallback((id: string) => {
@@ -891,11 +1292,14 @@ export default function App() {
   const handleApplyBulk = useCallback(
     async (payload: { author: string; series: string; saveCanonical: boolean }) => {
       const selectedBooks = books.filter((b) => selectedIds.has(b.id));
+      const unifiedSeries = payload.series.trim()
+        ? normalizeSeriesCapitalization(payload.series.trim())
+        : '';
 
       setDraftsById((prev) =>
         applyBulkAuthorAndSeries(prev, selectedIds, {
           author: payload.author,
-          series: payload.series,
+          series: unifiedSeries,
         })
       );
 
@@ -909,13 +1313,13 @@ export default function App() {
             await handleUpsertAuthorAlias(variant, payload.author);
           }
         }
-        if (payload.series) {
-          const seriesVariants = new Set<string>([payload.series]);
+        if (unifiedSeries) {
+          const seriesVariants = new Set<string>([unifiedSeries]);
           for (const b of selectedBooks) {
             if (b.series?.trim()) seriesVariants.add(b.series.trim());
           }
           for (const variant of seriesVariants) {
-            await handleUpsertSeriesAlias(variant, payload.series);
+            await handleUpsertSeriesAlias(variant, unifiedSeries);
           }
         }
       }
@@ -937,9 +1341,73 @@ export default function App() {
     [books, draftsById, selectedIds]
   );
 
-  const handleReorderBooks = useCallback((sourceId: string, targetId: string) => {
-    setBooks((prev) => reorderBooksList(prev, sourceId, targetId));
+  const handleChangeBlockSortMode = useCallback((blockId: string, mode: BlockSortMode) => {
+    setBlockSortModes((prev) => ({
+      ...prev,
+      [blockId]: mode,
+    }));
   }, []);
+
+  const handleRenumberBlock = useCallback(
+    (
+      blockId: string,
+      orderedIds: string[],
+      options: { startAt?: number; customIndices?: string[] }
+    ) => {
+      setDraftsById((prev) => renumberBlockByCurrentOrder(orderedIds, prev, options));
+      setBlockSortModes((prev) => ({
+        ...prev,
+        [blockId]: 'index',
+      }));
+    },
+    []
+  );
+
+  const handleUnifyBlockSeries = useCallback(
+    (blockIds: string[], unifiedSeriesName: string) => {
+      const cleanUnified = normalizeSeriesCapitalization(unifiedSeriesName);
+      setDraftsById((prev) => unifyBlockSeriesName(prev, blockIds, cleanUnified));
+    },
+    []
+  );
+
+  const handleReorderBooks = useCallback(
+    (
+      sourceId: string,
+      targetId: string,
+      blockId?: string,
+      currentBlockOrderIds?: string[]
+    ) => {
+      setBooks((prev) => {
+        let base = prev;
+        // If reordering inside a sorted block (e.g. publishYear or index), first align those books
+        // to their current visual order so dragging/arrows behaves 100% WYSIWYG.
+        if (currentBlockOrderIds && currentBlockOrderIds.length > 1) {
+          const idSet = new Set(currentBlockOrderIds);
+          const byId = new Map(prev.map((b) => [b.id, b]));
+          const aligned = currentBlockOrderIds
+            .map((id) => byId.get(id))
+            .filter((b): b is EpubBook => Boolean(b));
+          let cursor = 0;
+          base = prev.map((book) => {
+            if (!idSet.has(book.id)) return book;
+            const replacement = aligned[cursor];
+            cursor += 1;
+            return replacement ?? book;
+          });
+        }
+        return reorderBooksList(base, sourceId, targetId);
+      });
+
+      if (blockId && blockId.startsWith('saga:')) {
+        setBlockSortModes((prev) => ({
+          ...prev,
+          [blockId]: 'manual',
+        }));
+      }
+    },
+    []
+  );
 
   const handleConfirmCover = useCallback(
     (selection: SelectedCoverDraft | null) => {
@@ -1079,10 +1547,35 @@ export default function App() {
     setDraftsById({});
     setProposalsById({});
     setSelectedIds(new Set());
+    setBlockSortModes({});
+    setCompletenessByBlockId({});
+    setAvailabilityByBookId({});
+    setActiveMissingBlock(null);
     setErrors([]);
     setNotice(null);
     setSearchQuery('');
   }, []);
+
+  const missingCountsByBlockId = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const [blockId, result] of Object.entries(completenessByBlockId)) {
+      counts[blockId] = result.missingBooks.length;
+    }
+    return counts;
+  }, [completenessByBlockId]);
+
+  const duplicatesById = useMemo(
+    () => detectDuplicateBooks(books, draftsById, proposalsById),
+    [books, draftsById, proposalsById]
+  );
+
+  const duplicateGroupCount = useMemo(() => {
+    const groups = new Set<string>();
+    for (const info of Object.values(duplicatesById)) {
+      groups.add(info.groupKey);
+    }
+    return groups.size;
+  }, [duplicatesById]);
 
   const filteredBooks = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -1276,10 +1769,13 @@ export default function App() {
 
             <button
               type="button"
-              onClick={() => setIsSettingsOpen(true)}
+              onClick={() => {
+                setSettingsInitialTab('paths');
+                setIsSettingsOpen(true);
+              }}
               disabled={isExporting}
               aria-label="Abrir configuración"
-              title="Configuración NAS, respaldos y diccionario SQLite"
+              title="Configuración NAS, diccionario SQLite y fuentes de búsqueda"
               className="inline-flex items-center gap-1.5 rounded-lg border border-[#D4CBB9] bg-[#F6F1E7] px-3 py-2 text-xs font-medium text-[#2E2924] transition-colors hover:bg-[#ECE4D5] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1F4E43] disabled:opacity-60 dark:border-[#3E372F] dark:bg-[#27231E] dark:text-[#E5DFD3] dark:hover:bg-[#322D27] whitespace-nowrap shrink-0"
             >
               <Settings className="h-4 w-4" />
@@ -1516,6 +2012,25 @@ export default function App() {
               </div>
             </div>
 
+            {duplicateGroupCount > 0 && (
+              <div
+                role="alert"
+                className="flex items-start gap-3 rounded-lg border border-[#E2BE88] bg-[#FDF5E7] px-4 py-2.5 text-xs text-[#8A4B0F] dark:border-[#63431B] dark:bg-[#2C2012] dark:text-[#F0C178]"
+              >
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                <p className="leading-relaxed">
+                  <span className="font-semibold">
+                    {duplicateGroupCount === 1
+                      ? 'Se detectó 1 libro posiblemente duplicado'
+                      : `Se detectaron ${duplicateGroupCount} títulos posiblemente duplicados`}
+                  </span>{' '}
+                  en la sesión (incluyendo copias repartidas en bloques distintos). Compara la
+                  resolución de portada y el peso del archivo en las filas marcadas antes de
+                  exportar al NAS.
+                </p>
+              </div>
+            )}
+
             <BookTable
               books={filteredBooks}
               draftsById={draftsById}
@@ -1526,10 +2041,17 @@ export default function App() {
               isLoading={isLoading}
               isNormalizing={isNormalizing}
               viewMode={viewMode}
+              blockSortModes={blockSortModes}
+              duplicatesById={duplicatesById}
+              missingCountsByBlockId={missingCountsByBlockId}
               onToggleSelect={handleToggleSelect}
               onToggleSelectAllVisible={handleToggleSelectAllVisible}
               onSelectBlock={handleSelectBlock}
               onApproveBlock={handleApproveBlock}
+              onChangeBlockSortMode={handleChangeBlockSortMode}
+              onRenumberBlock={handleRenumberBlock}
+              onUnifyBlockSeries={handleUnifyBlockSeries}
+              onOpenMissingBooks={handleOpenMissingBooks}
               onClearSelection={handleClearSelection}
               onUpdateField={handleUpdateField}
               onAcceptSuggestion={handleAcceptSuggestion}
@@ -1559,17 +2081,44 @@ export default function App() {
         />
       )}
 
+      {/* Missing Books & Availability Finder Modal */}
+      {activeMissingBlock && (
+        <MissingBooksPanel
+          seriesName={activeMissingBlock.title}
+          completeness={completenessByBlockId[activeMissingBlock.id] ?? null}
+          isCheckingSeries={isCheckingMissingSeries}
+          seriesError={missingSeriesError}
+          availabilityByBookId={availabilityByBookId}
+          loadingAvailabilityIds={loadingAvailabilityIds}
+          onRecheckSeries={() => void runSeriesCompletenessCheck(activeMissingBlock)}
+          onFindAvailability={(book, forceRefresh) =>
+            void handleFindAvailability(book, forceRefresh)
+          }
+          onOpenSourceUrl={handleOpenSourceUrl}
+          onOpenSourceSettings={() => {
+            setActiveMissingBlock(null);
+            setSettingsInitialTab('sources');
+            setIsSettingsOpen(true);
+          }}
+          onClose={() => setActiveMissingBlock(null)}
+        />
+      )}
+
       {/* Settings Modal */}
       {isSettingsOpen && (
         <SettingsModal
           settings={settings}
           canonicalAuthors={canonicalAuthors}
           canonicalSeries={canonicalSeries}
+          searchSources={searchSources}
+          initialTab={settingsInitialTab}
           onSaveSettings={handleSaveSettings}
           onUpsertAuthorAlias={handleUpsertAuthorAlias}
           onDeleteAuthorAlias={handleDeleteAuthorAlias}
           onUpsertSeriesAlias={handleUpsertSeriesAlias}
           onDeleteSeriesAlias={handleDeleteSeriesAlias}
+          onUpsertSearchSource={handleUpsertSearchSource}
+          onDeleteSearchSource={handleDeleteSearchSource}
           onClose={() => setIsSettingsOpen(false)}
         />
       )}

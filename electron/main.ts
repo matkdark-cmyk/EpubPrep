@@ -1,7 +1,7 @@
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { app, BrowserWindow, dialog, ipcMain, session } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, session, shell } from 'electron';
 import sharp from 'sharp';
 import { createUserDataDatabase, type EpubPrepDatabase } from './db/sqlite.ts';
 import { scanEpubPaths } from './epub/reader.ts';
@@ -11,6 +11,11 @@ import {
   exportApprovedBatch,
 } from './epub/writer.ts';
 import { normalizeAndSearchBatch } from './normalizer/rules.ts';
+import {
+  clearAvailabilityCache,
+  findBookAvailability,
+} from './providers/availabilityFinder.ts';
+import { detectMissingSeriesBooks } from './providers/seriesCompleteness.ts';
 import {
   createAutoUpdaterController,
   type AutoUpdaterController,
@@ -25,6 +30,8 @@ import { DownloadsWatcher } from './watcher/downloadsWatcher.ts';
 import type {
   AppSettings,
   AppUpdateState,
+  AvailabilityQueryInput,
+  BookAvailabilityResult,
   BookDraft,
   BookNormalizationProposal,
   CanonicalAlias,
@@ -34,9 +41,13 @@ import type {
   EpubBook,
   ExportBatchSummary,
   ExportBookRequest,
+  OpenSourceUrlRequest,
   RestoredSessionPayload,
   ScanResult,
+  SearchSourceConfig,
   SelectedCoverDraft,
+  SeriesCompletenessRequest,
+  SeriesCompletenessResult,
   WorkspaceSessionSnapshot,
 } from '../src/types/epub.ts';
 
@@ -626,6 +637,130 @@ function registerIpcHandlers(): void {
   ipcMain.handle('session:clear-updated-flag', async (): Promise<void> => {
     await clearJustUpdatedFlag(app.getPath('userData'), app.getVersion());
   });
+
+  // Missing saga books detector + direct availability finder + configurable search sources
+  ipcMain.handle(
+    'series:check-completeness',
+    async (_event, request: unknown): Promise<SeriesCompletenessResult> => {
+      const payload = request as SeriesCompletenessRequest;
+      if (!payload || typeof payload.seriesName !== 'string' || !payload.seriesName.trim()) {
+        return {
+          seriesName: '',
+          totalKnownBooks: 0,
+          ownedCount: 0,
+          missingBooks: [],
+          sourcesConsulted: [],
+          checkedAt: new Date().toISOString(),
+          note: 'Nombre de serie vacío.',
+        };
+      }
+      return detectMissingSeriesBooks(payload);
+    }
+  );
+
+  ipcMain.handle(
+    'availability:find',
+    async (_event, query: unknown): Promise<BookAvailabilityResult> => {
+      const payload = query as AvailabilityQueryInput;
+      const sources = getDb().listSearchSources();
+      return findBookAvailability(
+        {
+          title: typeof payload?.title === 'string' ? payload.title : '',
+          author: typeof payload?.author === 'string' ? payload.author : '',
+          series: typeof payload?.series === 'string' ? payload.series : undefined,
+          forceRefresh: Boolean(payload?.forceRefresh),
+        },
+        sources
+      );
+    }
+  );
+
+  ipcMain.handle('db:list-search-sources', (): SearchSourceConfig[] => {
+    return getDb().listSearchSources();
+  });
+
+  ipcMain.handle(
+    'db:upsert-search-source',
+    (_event, source: unknown): SearchSourceConfig => {
+      const saved = getDb().upsertSearchSource(source as Omit<SearchSourceConfig, 'updatedAt'>);
+      clearAvailabilityCache();
+      return saved;
+    }
+  );
+
+  ipcMain.handle('db:delete-search-source', (_event, id: unknown): boolean => {
+    if (typeof id !== 'string') return false;
+    const deleted = getDb().deleteSearchSource(id);
+    if (deleted) clearAvailabilityCache();
+    return deleted;
+  });
+
+  ipcMain.handle(
+    'sources:open-url',
+    async (_event, payload: unknown): Promise<{ ok: boolean; error?: string }> => {
+      const req = payload as OpenSourceUrlRequest;
+      if (!req || typeof req.url !== 'string') {
+        return { ok: false, error: 'URL inválida.' };
+      }
+
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(req.url.trim());
+      } catch {
+        return { ok: false, error: 'La dirección web no tiene un formato válido.' };
+      }
+
+      if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+        return { ok: false, error: 'Solo se permiten enlaces http:// o https://.' };
+      }
+
+      try {
+        if (req.openMode === 'embedded') {
+          const popup = new BrowserWindow({
+            width: 1120,
+            height: 780,
+            minWidth: 820,
+            minHeight: 560,
+            parent: mainWindow ?? undefined,
+            title: req.title ? `EpubPrep — ${req.title}` : 'EpubPrep — Tienda / Fuente',
+            autoHideMenuBar: true,
+            icon: resolveAppIconPath(),
+            webPreferences: {
+              partition: 'persist:epubprep-sources',
+              contextIsolation: true,
+              nodeIntegration: false,
+              sandbox: true,
+              webSecurity: true,
+            },
+          });
+
+          popup.webContents.setWindowOpenHandler(({ url }) => {
+            try {
+              const target = new URL(url);
+              if (target.protocol === 'https:' || target.protocol === 'http:') {
+                void popup.loadURL(target.toString());
+              }
+            } catch {
+              // Ignore invalid popup URLs
+            }
+            return { action: 'deny' };
+          });
+
+          await popup.loadURL(parsedUrl.toString());
+          return { ok: true };
+        }
+
+        await shell.openExternal(parsedUrl.toString());
+        return { ok: true };
+      } catch (error) {
+        appendErrorLog('sources:open-url', error);
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : 'No se pudo abrir el enlace.',
+        };
+      }
+    }
+  );
 }
 
 async function createMainWindow(): Promise<void> {

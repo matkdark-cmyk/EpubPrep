@@ -1,18 +1,24 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
+  BookMarked,
   BookOpen,
+  Calendar,
   Check,
   CheckCheck,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Copy,
   GripVertical,
+  Hash,
   ImageOff,
   ListOrdered,
   RotateCcw,
   ShieldCheck,
+  Sparkles,
   Trash2,
 } from 'lucide-react';
 import {
@@ -21,7 +27,14 @@ import {
   isFieldModified,
   type SequenceSortMode,
 } from '../lib/reviewHelpers.ts';
-import { groupAndOrderBooks, type BookBlock } from '../lib/seriesGrouping.ts';
+import {
+  extractBookPublishYear,
+  groupAndOrderBooks,
+  parseNumericIndex,
+  type BlockSortMode,
+  type BookBlock,
+  type DuplicateBookInfo,
+} from '../lib/seriesGrouping.ts';
 import type {
   BookDraft,
   BookNormalizationProposal,
@@ -42,10 +55,21 @@ interface BookTableProps {
   isLoading: boolean;
   isNormalizing: boolean;
   viewMode: 'grouped' | 'flat';
+  blockSortModes: Record<string, BlockSortMode>;
+  duplicatesById: Record<string, DuplicateBookInfo>;
+  missingCountsByBlockId: Record<string, number>;
   onToggleSelect: (id: string) => void;
   onToggleSelectAllVisible: (visibleIds: string[]) => void;
   onSelectBlock: (blockIds: string[]) => void;
   onApproveBlock: (blockIds: string[], approve: boolean) => void;
+  onChangeBlockSortMode: (blockId: string, mode: BlockSortMode) => void;
+  onRenumberBlock: (
+    blockId: string,
+    orderedIds: string[],
+    options: { startAt?: number; customIndices?: string[] }
+  ) => void;
+  onUnifyBlockSeries: (blockIds: string[], unifiedSeriesName: string) => void;
+  onOpenMissingBooks: (block: BookBlock) => void;
   onClearSelection: () => void;
   onUpdateField: (bookId: string, field: ProposalFieldName, value: string) => void;
   onAcceptSuggestion: (bookId: string, suggestion: FieldSuggestion) => void;
@@ -60,7 +84,12 @@ interface BookTableProps {
     saveCanonical: boolean;
   }) => Promise<void>;
   onAssignSequence: (sortBy: SequenceSortMode, startAt: number) => void;
-  onReorderBooks: (sourceId: string, targetId: string) => void;
+  onReorderBooks: (
+    sourceId: string,
+    targetId: string,
+    blockId?: string,
+    currentBlockOrderIds?: string[]
+  ) => void;
   onOpenCoverPicker: (bookId: string) => void;
   onRemoveBook: (id: string) => void;
 }
@@ -83,6 +112,7 @@ const SOURCE_LABELS: Record<SuggestionSource, string> = {
   appleBooks: 'Apple Books',
   googleBooks: 'Google Books',
   openLibrary: 'Open Library',
+  wikidata: 'Wikidata',
 };
 
 function formatFileSize(bytes: number): string {
@@ -235,10 +265,17 @@ export function BookTable({
   isLoading,
   isNormalizing,
   viewMode,
+  blockSortModes,
+  duplicatesById,
+  missingCountsByBlockId,
   onToggleSelect,
   onToggleSelectAllVisible,
   onSelectBlock,
   onApproveBlock,
+  onChangeBlockSortMode,
+  onRenumberBlock,
+  onUnifyBlockSeries,
+  onOpenMissingBooks,
   onClearSelection,
   onUpdateField,
   onAcceptSuggestion,
@@ -261,6 +298,8 @@ export function BookTable({
   const [sequenceStart, setSequenceStart] = useState('1');
   const [draggedBookId, setDraggedBookId] = useState<string | null>(null);
   const [dragOverBookId, setDragOverBookId] = useState<string | null>(null);
+  const [renumberOpenBlockId, setRenumberOpenBlockId] = useState<string | null>(null);
+  const [customSequenceByBlock, setCustomSequenceByBlock] = useState<Record<string, string>>({});
 
   const selectAllRef = useRef<HTMLInputElement | null>(null);
 
@@ -313,8 +352,8 @@ export function BookTable({
 
   const groupedBlocks: BookBlock[] = useMemo(() => {
     if (viewMode !== 'grouped') return [];
-    return groupAndOrderBooks(books, draftsById, proposalsById);
-  }, [books, draftsById, proposalsById, viewMode]);
+    return groupAndOrderBooks(books, draftsById, proposalsById, blockSortModes);
+  }, [blockSortModes, books, draftsById, proposalsById, viewMode]);
 
   const toggleExpand = (id: string) => {
     setExpandedIds((prev) => {
@@ -538,75 +577,269 @@ export function BookTable({
               className="book-paper overflow-hidden rounded-lg border border-[#DDD4C5] dark:border-[#332D27]"
             >
               {block && (
-                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#DDD4C5] bg-[#EFE8DA]/90 px-4 py-3 dark:border-[#332D27] dark:bg-[#231F1B]/90">
-                  <div className="min-w-0 space-y-0.5">
-                    <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
-                      <h2 className="font-display text-base font-semibold text-[#1E1B18] dark:text-[#F2EDE4]">
-                        {block.title}
-                      </h2>
-                      <span className="text-xs text-[#6B6155] dark:text-[#A39A8C] tabular-nums">
-                        {block.books.length}{' '}
-                        {block.books.length === 1
-                          ? block.kind === 'saga'
-                            ? 'tomo'
-                            : 'libro'
-                          : block.kind === 'saga'
-                            ? 'tomos'
-                            : 'libros'}
-                      </span>
-                      {block.authors.length > 0 && (
-                        <>
-                          <span aria-hidden="true" className="text-[#B5AA9A] dark:text-[#574F46]">
-                            ·
+                <div className="border-b border-[#DDD4C5] bg-[#EFE8DA]/90 px-4 py-3 dark:border-[#332D27] dark:bg-[#231F1B]/90">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+                        <h2 className="font-display text-base font-semibold text-[#1E1B18] dark:text-[#F2EDE4]">
+                          {block.title}
+                        </h2>
+                        <span className="text-xs text-[#6B6155] dark:text-[#A39A8C] tabular-nums">
+                          {block.books.length}{' '}
+                          {block.books.length === 1
+                            ? block.kind === 'saga'
+                              ? 'tomo'
+                              : 'libro'
+                            : block.kind === 'saga'
+                              ? 'tomos'
+                              : 'libros'}
+                        </span>
+                        {block.authors.length > 0 && (
+                          <>
+                            <span aria-hidden="true" className="text-[#B5AA9A] dark:text-[#574F46]">
+                              ·
+                            </span>
+                            <span className="truncate text-xs text-[#5C5347] dark:text-[#BEB5A7]">
+                              {block.authors.slice(0, 2).join(', ')}
+                              {block.authors.length > 2 ? ` y ${block.authors.length - 2} más` : ''}
+                            </span>
+                          </>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs">
+                        {block.kind === 'standalone' ? (
+                          <span className="inline-flex items-center gap-1.5 text-[#5C5347] dark:text-[#BEB5A7]">
+                            <BookOpen className="h-3.5 w-3.5 shrink-0" />
+                            {block.autoOrderedLabel}
                           </span>
-                          <span className="truncate text-xs text-[#5C5347] dark:text-[#BEB5A7]">
-                            {block.authors.slice(0, 2).join(', ')}
-                            {block.authors.length > 2 ? ` y ${block.authors.length - 2} más` : ''}
+                        ) : block.orderStatus === 'confirmed' ? (
+                          <span className="inline-flex items-center gap-1.5 font-medium text-[#1F4E43] dark:text-[#6EC5AD]">
+                            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                            {block.autoOrderedLabel}
                           </span>
-                        </>
-                      )}
+                        ) : (
+                          <span className="inline-flex items-center gap-1.5 font-medium text-[#9A5B13] dark:text-[#E8B464]">
+                            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                            {block.autoOrderedLabel}
+                          </span>
+                        )}
+
+                        {block.hasInconsistentSeriesCasing && block.kind === 'saga' && (
+                          <>
+                            <span aria-hidden="true" className="text-[#B5AA9A] dark:text-[#574F46]">
+                              ·
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => onUnifyBlockSeries(blockIds, block.title)}
+                              title={`Unificar mayúsculas de la serie como «${block.title}»`}
+                              className="inline-flex items-center gap-1 font-medium text-[#1F4E43] underline-offset-2 hover:underline dark:text-[#6EC5AD]"
+                            >
+                              <Sparkles className="h-3 w-3 shrink-0" />
+                              Unificar nombre de serie («{block.title}»)
+                            </button>
+                          </>
+                        )}
+
+                        {block.approvedCount > 0 && (
+                          <>
+                            <span aria-hidden="true" className="text-[#B5AA9A] dark:text-[#574F46]">
+                              ·
+                            </span>
+                            <span className="tabular-nums text-[#5C5347] dark:text-[#BEB5A7]">
+                              {block.approvedCount} de {block.books.length} aprobados
+                            </span>
+                          </>
+                        )}
+                      </div>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
-                      <span className="inline-flex items-center gap-1.5 font-medium text-[#1F4E43] dark:text-[#6EC5AD]">
-                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                        {block.autoOrderedLabel}
-                      </span>
-                      {block.approvedCount > 0 && (
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {block.kind === 'saga' && (
                         <>
-                          <span aria-hidden="true" className="text-[#B5AA9A] dark:text-[#574F46]">
-                            ·
-                          </span>
-                          <span className="tabular-nums text-[#5C5347] dark:text-[#BEB5A7]">
-                            {block.approvedCount} de {block.books.length} aprobados
-                          </span>
+                          <div
+                            role="group"
+                            aria-label={`Ordenar bloque ${block.title}`}
+                            className="inline-flex items-center rounded-md border border-[#CFC5B4] bg-[#F6F1E7] p-0.5 dark:border-[#3E372F] dark:bg-[#1D1A16]"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => onChangeBlockSortMode(block.id, 'index')}
+                              className={`inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                                block.sortMode === 'index'
+                                  ? 'bg-[#1F4E43] text-[#FAF7F0] dark:bg-[#2A6859]'
+                                  : 'text-[#544B41] hover:text-[#1E1B18] dark:text-[#B8AEA0] dark:hover:text-[#F0EBE1]'
+                              }`}
+                            >
+                              <Hash className="h-3 w-3" />
+                              Por índice
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onChangeBlockSortMode(block.id, 'publishYear')}
+                              title="Ordenar de forma sugerida por año de primera publicación (editable)"
+                              className={`inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                                block.sortMode === 'publishYear'
+                                  ? 'bg-[#9A5B13] text-[#FAF7F0] dark:bg-[#A6651A]'
+                                  : 'text-[#544B41] hover:text-[#1E1B18] dark:text-[#B8AEA0] dark:hover:text-[#F0EBE1]'
+                              }`}
+                            >
+                              <Calendar className="h-3 w-3" />
+                              Por fecha de publicación
+                            </button>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setRenumberOpenBlockId((prev) =>
+                                prev === block.id ? null : block.id
+                              )
+                            }
+                            className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                              renumberOpenBlockId === block.id
+                                ? 'border-[#1F4E43] bg-[#EAF2EF] text-[#1F4E43] dark:border-[#4E9A84] dark:bg-[#1A2D28] dark:text-[#6EC5AD]'
+                                : 'border-[#CFC5B4] bg-[#F6F1E7] text-[#2E2924] hover:bg-[#ECE4D5] dark:border-[#3E372F] dark:bg-[#27231E] dark:text-[#E5DFD3] dark:hover:bg-[#322D27]'
+                            }`}
+                          >
+                            <ListOrdered className="h-3.5 w-3.5" />
+                            Renumerar según orden actual
+                          </button>
+
+                          {(() => {
+                            const checkedMissing = missingCountsByBlockId[block.id];
+                            let localGapCount = 0;
+                            if (typeof checkedMissing !== 'number') {
+                              const ints = new Set<number>();
+                              for (const b of block.books) {
+                                const num = parseNumericIndex(
+                                  draftsById[b.id]?.seriesIndex ?? b.seriesIndex
+                                );
+                                if (num !== null && Number.isInteger(num) && num >= 1 && num <= 40) {
+                                  ints.add(num);
+                                }
+                              }
+                              if (ints.size > 0) {
+                                const maxInt = Math.max(...Array.from(ints));
+                                for (let i = 1; i <= maxInt; i += 1) {
+                                  if (!ints.has(i)) localGapCount += 1;
+                                }
+                              }
+                            }
+                            const hasMissing =
+                              (typeof checkedMissing === 'number' && checkedMissing > 0) ||
+                              localGapCount > 0;
+                            const label =
+                              typeof checkedMissing === 'number'
+                                ? checkedMissing > 0
+                                  ? `Ver faltantes (${checkedMissing})`
+                                  : 'Ver faltantes (0)'
+                                : localGapCount > 0
+                                  ? `Ver faltantes (${localGapCount}+)`
+                                  : 'Ver faltantes';
+
+                            return (
+                              <button
+                                type="button"
+                                onClick={() => onOpenMissingBooks(block)}
+                                title="Detectar tomos faltantes de esta saga y buscarlos en Kobo Store, tiendas y repositorios"
+                                className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap tabular-nums ${
+                                  hasMissing
+                                    ? 'border-[#C98A3A] bg-[#FDF5E7] text-[#8A4B0F] hover:bg-[#F7E7CA] dark:border-[#7B5220] dark:bg-[#2C2012] dark:text-[#F0C178] dark:hover:bg-[#3A2A16]'
+                                    : 'border-[#CFC5B4] bg-[#F6F1E7] text-[#2E2924] hover:bg-[#ECE4D5] dark:border-[#3E372F] dark:bg-[#27231E] dark:text-[#E5DFD3] dark:hover:bg-[#322D27]'
+                                }`}
+                              >
+                                <BookMarked className="h-3.5 w-3.5" />
+                                {label}
+                              </button>
+                            );
+                          })()}
                         </>
                       )}
+
+                      <button
+                        type="button"
+                        onClick={() => onSelectBlock(blockIds)}
+                        className="rounded-md border border-[#CFC5B4] bg-[#F6F1E7] px-2.5 py-1.5 text-xs font-medium text-[#2E2924] transition-colors hover:bg-[#ECE4D5] dark:border-[#3E372F] dark:bg-[#27231E] dark:text-[#E5DFD3] dark:hover:bg-[#322D27] whitespace-nowrap"
+                      >
+                        {allBlockSelected ? 'Deseleccionar bloque' : 'Seleccionar bloque'}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => onApproveBlock(blockIds, !block.allApproved)}
+                        className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                          block.allApproved
+                            ? 'border-[#1F4E43] bg-[#1F4E43] text-[#FAF7F0] dark:border-[#2A6859] dark:bg-[#2A6859]'
+                            : 'border-[#1F4E43] bg-[#EAF2EF] text-[#1F4E43] hover:bg-[#DCEAE4] dark:border-[#4E9A84] dark:bg-[#1A2D28] dark:text-[#6EC5AD] dark:hover:bg-[#223B34]'
+                        }`}
+                      >
+                        <CheckCheck className="h-3.5 w-3.5" />
+                        {block.allApproved ? 'Bloque aprobado' : 'Aprobar bloque'}
+                      </button>
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => onSelectBlock(blockIds)}
-                      className="rounded-md border border-[#CFC5B4] bg-[#F6F1E7] px-2.5 py-1.5 text-xs font-medium text-[#2E2924] transition-colors hover:bg-[#ECE4D5] dark:border-[#3E372F] dark:bg-[#27231E] dark:text-[#E5DFD3] dark:hover:bg-[#322D27] whitespace-nowrap"
-                    >
-                      {allBlockSelected ? 'Deseleccionar bloque' : 'Seleccionar bloque'}
-                    </button>
+                  {/* Inline quick renumbering bar for this block (respects drag/manual order & supports decimals like 0.1, 0.5, 1, 2, 3) */}
+                  {block.kind === 'saga' && renumberOpenBlockId === block.id && (
+                    <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-[#DDD4C5] pt-3 dark:border-[#332D27]">
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <span className="text-[#5C5347] dark:text-[#BEB5A7]">
+                          Arrastra o usa ↑ ↓ para ordenar los tomos y luego aplica la numeración:
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onRenumberBlock(block.id, blockIds, { startAt: 1 });
+                            setRenumberOpenBlockId(null);
+                          }}
+                          className="rounded-md bg-[#1F4E43] px-2.5 py-1 text-xs font-medium text-[#FAF7F0] transition-colors hover:bg-[#173D34] dark:bg-[#2A6859] dark:hover:bg-[#337B6A] whitespace-nowrap"
+                        >
+                          Aplicar 1, 2, 3…
+                        </button>
+                      </div>
 
-                    <button
-                      type="button"
-                      onClick={() => onApproveBlock(blockIds, !block.allApproved)}
-                      className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-                        block.allApproved
-                          ? 'border-[#1F4E43] bg-[#1F4E43] text-[#FAF7F0] dark:border-[#2A6859] dark:bg-[#2A6859]'
-                          : 'border-[#1F4E43] bg-[#EAF2EF] text-[#1F4E43] hover:bg-[#DCEAE4] dark:border-[#4E9A84] dark:bg-[#1A2D28] dark:text-[#6EC5AD] dark:hover:bg-[#223B34]'
-                      }`}
-                    >
-                      <CheckCheck className="h-3.5 w-3.5" />
-                      {block.allApproved ? 'Bloque aprobado' : 'Aprobar bloque'}
-                    </button>
-                  </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <label
+                          htmlFor={`custom-seq-${block.id}`}
+                          className="text-[11px] font-medium text-[#6B6155] dark:text-[#A39A8C] whitespace-nowrap"
+                        >
+                          Secuencia personalizada (precuelas):
+                        </label>
+                        <input
+                          id={`custom-seq-${block.id}`}
+                          type="text"
+                          value={customSequenceByBlock[block.id] ?? ''}
+                          onChange={(e) =>
+                            setCustomSequenceByBlock((prev) => ({
+                              ...prev,
+                              [block.id]: e.target.value,
+                            }))
+                          }
+                          placeholder="0.1, 0.5, 1, 2, 3"
+                          className="book-paper w-44 rounded-md border border-[#D4CBB9] px-2.5 py-1 font-mono text-xs text-[#1E1B18] placeholder:text-[#8E8375] focus:border-[#1F4E43] focus:outline-none dark:border-[#3B342C] dark:text-[#EDE8DF]"
+                        />
+                        <button
+                          type="button"
+                          disabled={!(customSequenceByBlock[block.id] ?? '').trim()}
+                          onClick={() => {
+                            const raw = (customSequenceByBlock[block.id] ?? '').trim();
+                            const tokens = raw
+                              .split(/[,\s;]+/)
+                              .map((s) => s.trim())
+                              .filter(Boolean);
+                            if (tokens.length === 0) return;
+                            onRenumberBlock(block.id, blockIds, { customIndices: tokens });
+                            setRenumberOpenBlockId(null);
+                          }}
+                          className="rounded-md border border-[#1F4E43] bg-[#EAF2EF] px-2.5 py-1 text-xs font-medium text-[#1F4E43] transition-colors hover:bg-[#DCEAE4] disabled:opacity-45 dark:border-[#4E9A84] dark:bg-[#1A2D28] dark:text-[#6EC5AD] whitespace-nowrap"
+                        >
+                          Aplicar secuencia
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -668,6 +901,8 @@ export function BookTable({
                 const isExpanded = expandedIds.has(book.id);
                 const isSelected = selectedIds.has(book.id);
                 const proposal = proposalsById[book.id];
+                const duplicateInfo = duplicatesById[book.id];
+                const publishYear = extractBookPublishYear(book, draft, proposal);
                 const modifiedCount = countModifiedFields(book, draft);
                 const pendingSuggestions = proposal
                   ? proposal.suggestions.filter(
@@ -700,7 +935,7 @@ export function BookTable({
                         if (!draggedBookId) return;
                         e.preventDefault();
                         e.stopPropagation();
-                        onReorderBooks(draggedBookId, book.id);
+                        onReorderBooks(draggedBookId, book.id, block?.id, block ? blockIds : undefined);
                         setDraggedBookId(null);
                         setDragOverBookId(null);
                       }}
@@ -709,6 +944,10 @@ export function BookTable({
                         setDragOverBookId(null);
                       }}
                       className={`group transition-colors ${
+                        duplicateInfo
+                          ? 'border-l-2 border-l-[#B45309] dark:border-l-[#E2A858] '
+                          : ''
+                      }${
                         dragOverBookId === book.id
                           ? 'bg-[#E5EFEA] dark:bg-[#1D302A]'
                           : isSelected
@@ -785,6 +1024,24 @@ export function BookTable({
                           <p className="mt-1 px-1.5 text-[11px] text-[#9A6019] dark:text-[#E2A858]">
                             Anti-inglés protegió texto en español
                           </p>
+                        )}
+                        {duplicateInfo && (
+                          <div className="mt-1.5 flex items-start gap-1.5 rounded border border-[#E2BE88] bg-[#FDF5E7] px-2 py-1 text-[11px] leading-snug text-[#8A4B0F] dark:border-[#63431B] dark:bg-[#2C2012] dark:text-[#F0C178]">
+                            <Copy className="mt-0.5 h-3 w-3 shrink-0" />
+                            <div className="min-w-0">
+                              <span className="font-semibold">Posible duplicado</span>
+                              <span className="font-mono tabular-nums">
+                                {' '}
+                                · Portada: {duplicateInfo.coverSummary} · Peso:{' '}
+                                {duplicateInfo.fileSizeLabel}
+                              </span>
+                              {duplicateInfo.otherBlocks.length > 0 && (
+                                <span className="block text-[10px] opacity-90">
+                                  También en: {duplicateInfo.otherBlocks.join(', ')}
+                                </span>
+                              )}
+                            </div>
+                          </div>
                         )}
                       </td>
 
@@ -880,6 +1137,7 @@ export function BookTable({
                         </p>
                         <p className="mt-0.5 font-mono text-[11px] tabular-nums text-[#756A5C] dark:text-[#9E9588] whitespace-nowrap">
                           {formatFileSize(book.fileSizeBytes)} · EPUB {book.epubVersion}
+                          {publishYear ? ` · ${publishYear}` : ''}
                         </p>
                         {modifiedCount > 0 && (
                           <p className="mt-0.5 text-[11px] tabular-nums text-[#1F4E43] dark:text-[#6EC5AD]">
@@ -921,7 +1179,14 @@ export function BookTable({
                               type="button"
                               disabled={rowIndex === 0}
                               onClick={() => {
-                                if (rowIndex > 0) onReorderBooks(book.id, list[rowIndex - 1].id);
+                                if (rowIndex > 0) {
+                                  onReorderBooks(
+                                    book.id,
+                                    list[rowIndex - 1].id,
+                                    block?.id,
+                                    block ? blockIds : undefined
+                                  );
+                                }
                               }}
                               title="Subir una posición"
                               aria-label="Subir libro"
@@ -934,7 +1199,12 @@ export function BookTable({
                               disabled={rowIndex === list.length - 1}
                               onClick={() => {
                                 if (rowIndex < list.length - 1) {
-                                  onReorderBooks(book.id, list[rowIndex + 1].id);
+                                  onReorderBooks(
+                                    book.id,
+                                    list[rowIndex + 1].id,
+                                    block?.id,
+                                    block ? blockIds : undefined
+                                  );
                                 }
                               }}
                               title="Bajar una posición"

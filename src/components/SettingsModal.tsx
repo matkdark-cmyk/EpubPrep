@@ -13,22 +13,31 @@ import type {
   AppSettings,
   CanonicalAlias,
   DirectoryAccessResult,
+  SearchSourceCategory,
+  SearchSourceConfig,
+  SearchSourceEngine,
+  SourceOpenMode,
   TransferMode,
 } from '../types/epub.ts';
+
+export type SettingsModalTab = 'paths' | 'dictionary' | 'sources';
 
 interface SettingsModalProps {
   settings: AppSettings;
   canonicalAuthors: CanonicalAlias[];
   canonicalSeries: CanonicalAlias[];
+  searchSources: SearchSourceConfig[];
+  initialTab?: SettingsModalTab;
   onSaveSettings: (partial: Partial<AppSettings>) => Promise<AppSettings>;
   onUpsertAuthorAlias: (variant: string, canonical: string) => Promise<void>;
   onDeleteAuthorAlias: (id: number) => Promise<void>;
   onUpsertSeriesAlias: (variant: string, canonical: string) => Promise<void>;
   onDeleteSeriesAlias: (id: number) => Promise<void>;
+  onUpsertSearchSource: (source: Omit<SearchSourceConfig, 'updatedAt'>) => Promise<void>;
+  onDeleteSearchSource: (id: string) => Promise<void>;
   onClose: () => void;
 }
 
-type ModalTab = 'paths' | 'dictionary';
 type DictTab = 'authors' | 'series';
 
 const RENAME_TOKENS = [
@@ -43,14 +52,18 @@ export function SettingsModal({
   settings,
   canonicalAuthors,
   canonicalSeries,
+  searchSources,
+  initialTab = 'paths',
   onSaveSettings,
   onUpsertAuthorAlias,
   onDeleteAuthorAlias,
   onUpsertSeriesAlias,
   onDeleteSeriesAlias,
+  onUpsertSearchSource,
+  onDeleteSearchSource,
   onClose,
 }: SettingsModalProps) {
-  const [activeTab, setActiveTab] = useState<ModalTab>('paths');
+  const [activeTab, setActiveTab] = useState<SettingsModalTab>(initialTab);
   const [dictTab, setDictTab] = useState<DictTab>('authors');
 
   const [nasIngestPath, setNasIngestPath] = useState(settings.nasIngestPath);
@@ -73,6 +86,24 @@ export function SettingsModal({
   const [newVariant, setNewVariant] = useState('');
   const [newCanonical, setNewCanonical] = useState('');
   const [aliasError, setAliasError] = useState<string | null>(null);
+
+  // Editable drafts for search sources + add custom source form
+  const [sourceDrafts, setSourceDrafts] = useState<Record<string, SearchSourceConfig>>({});
+  const [newSrcName, setNewSrcName] = useState('');
+  const [newSrcCategory, setNewSrcCategory] = useState<SearchSourceCategory>('repository');
+  const [newSrcEngine, setNewSrcEngine] = useState<SearchSourceEngine>('html_scrape');
+  const [newSrcBaseUrl, setNewSrcBaseUrl] = useState('');
+  const [newSrcTemplate, setNewSrcTemplate] = useState('');
+  const [newSrcOpenMode, setNewSrcOpenMode] = useState<SourceOpenMode>('external');
+  const [sourceError, setSourceError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const map: Record<string, SearchSourceConfig> = {};
+    for (const src of searchSources) {
+      map[src.id] = src;
+    }
+    setSourceDrafts(map);
+  }, [searchSources]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -186,6 +217,74 @@ export function SettingsModal({
 
   const activeAliases = dictTab === 'authors' ? canonicalAuthors : canonicalSeries;
 
+  const handleSaveSourceRow = useCallback(
+    async (src: SearchSourceConfig) => {
+      setSourceError(null);
+      try {
+        await onUpsertSearchSource({
+          id: src.id,
+          name: src.name,
+          category: src.category,
+          engine: src.engine,
+          baseUrl: src.baseUrl,
+          searchUrlTemplate: src.searchUrlTemplate,
+          enabled: src.enabled,
+          sortOrder: src.isOfficialKobo ? 1 : src.sortOrder,
+          openMode: src.openMode,
+          isOfficialKobo: src.isOfficialKobo,
+        });
+        setSaveMessage(`Fuente «${src.name}» actualizada en SQLite.`);
+      } catch (error) {
+        setSourceError(error instanceof Error ? error.message : 'No se pudo actualizar la fuente.');
+      }
+    },
+    [onUpsertSearchSource]
+  );
+
+  const handleAddCustomSource = useCallback(async () => {
+    setSourceError(null);
+    const name = newSrcName.trim();
+    const baseUrl = newSrcBaseUrl.trim();
+    const template = newSrcTemplate.trim();
+    if (!name || !baseUrl || !template) {
+      setSourceError('Completa nombre, URL base y plantilla con {query}.');
+      return;
+    }
+    const slug = `custom-${name
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '') || Date.now()}`;
+    try {
+      await onUpsertSearchSource({
+        id: slug,
+        name,
+        category: newSrcCategory,
+        engine: newSrcEngine,
+        baseUrl,
+        searchUrlTemplate: template,
+        enabled: true,
+        sortOrder: newSrcCategory === 'store' ? 8 : 20,
+        openMode: newSrcOpenMode,
+      });
+      setNewSrcName('');
+      setNewSrcBaseUrl('');
+      setNewSrcTemplate('');
+      setSaveMessage(`Fuente «${name}» añadida en SQLite.`);
+    } catch (error) {
+      setSourceError(error instanceof Error ? error.message : 'No se pudo añadir la fuente.');
+    }
+  }, [
+    newSrcBaseUrl,
+    newSrcCategory,
+    newSrcEngine,
+    newSrcName,
+    newSrcOpenMode,
+    newSrcTemplate,
+    onUpsertSearchSource,
+  ]);
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-[#14110E]/70 p-4 backdrop-blur-[2px]"
@@ -244,6 +343,17 @@ export function SettingsModal({
             }`}
           >
             Diccionario canónico ({canonicalAuthors.length + canonicalSeries.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('sources')}
+            className={`rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap tabular-nums ${
+              activeTab === 'sources'
+                ? 'bg-[#1F4E43] text-[#FAF7F0] dark:bg-[#2A6859]'
+                : 'text-[#5C5347] hover:bg-[#E7DFD0] dark:text-[#B8AFA2] dark:hover:bg-[#2B2621]'
+            }`}
+          >
+            Fuentes de búsqueda ({searchSources.length})
           </button>
         </div>
 
@@ -598,6 +708,212 @@ export function SettingsModal({
                   </table>
                 </div>
               )}
+            </div>
+          )}
+
+          {activeTab === 'sources' && (
+            <div className="space-y-5">
+              <p className="text-xs leading-relaxed text-[#6B6155] dark:text-[#A39A8C]">
+                Configura tiendas y repositorios para buscar tomos faltantes sin recompilar la
+                aplicación.{' '}
+                <strong className="text-[#1E1B18] dark:text-[#F0EBE1]">Kobo Store</strong> se
+                mantiene fija en posición #1 dentro de «Dónde comprar»; puedes ajustar su región
+                (por ejemplo <span className="font-mono">ww/es</span> o{' '}
+                <span className="font-mono">es/es</span>) y el modo de apertura.
+              </p>
+
+              {sourceError && (
+                <p className="text-xs font-medium text-[#9B2C25] dark:text-[#E5847D]">
+                  {sourceError}
+                </p>
+              )}
+
+              <div className="space-y-2.5">
+                {searchSources.map((src) => {
+                  const row = sourceDrafts[src.id] ?? src;
+                  const updateRow = (patch: Partial<SearchSourceConfig>) => {
+                    setSourceDrafts((prev) => ({
+                      ...prev,
+                      [src.id]: { ...row, ...patch },
+                    }));
+                  };
+
+                  return (
+                    <div
+                      key={src.id}
+                      className={`rounded-lg border p-3.5 space-y-2.5 ${
+                        src.isOfficialKobo
+                          ? 'border-[#1F4E43]/45 bg-[#F2F7F5]/80 dark:border-[#4E9A84]/45 dark:bg-[#182622]/70'
+                          : 'border-[#DDD4C5] bg-[#FAF6EE] dark:border-[#332D27] dark:bg-[#1E1B17]'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <input
+                            type="checkbox"
+                            checked={row.enabled}
+                            onChange={(e) => {
+                              const next = { ...row, enabled: e.target.checked };
+                              updateRow({ enabled: e.target.checked });
+                              void handleSaveSourceRow(next);
+                            }}
+                            aria-label={`Activar ${row.name}`}
+                            className="h-4 w-4 cursor-pointer accent-[#1F4E43]"
+                          />
+                          <span className="text-xs font-semibold text-[#1E1B18] dark:text-[#F2EDE4]">
+                            {row.name}
+                          </span>
+                          <span className="text-[11px] text-[#6B6155] dark:text-[#A39A8C]">
+                            · {row.category === 'store' ? 'Tienda' : 'Repositorio'}
+                            {src.isOfficialKobo ? ' · Posición fija #1 (Tienda oficial Kobo)' : ''}
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          {!src.isOfficialKobo && (
+                            <label className="inline-flex items-center gap-1 text-[11px] text-[#6B6155] dark:text-[#A39A8C]">
+                              Orden
+                              <input
+                                type="number"
+                                min={row.category === 'store' ? 2 : 10}
+                                value={row.sortOrder}
+                                onChange={(e) =>
+                                  updateRow({
+                                    sortOrder: Math.max(
+                                      row.category === 'store' ? 2 : 10,
+                                      Number.parseInt(e.target.value, 10) || 10
+                                    ),
+                                  })
+                                }
+                                className="book-paper w-14 rounded border border-[#D4CBB9] px-1.5 py-0.5 font-mono text-xs tabular-nums text-[#1E1B18] dark:border-[#3B342C] dark:text-[#EDE8DF]"
+                              />
+                            </label>
+                          )}
+
+                          <select
+                            value={row.openMode}
+                            onChange={(e) =>
+                              updateRow({ openMode: e.target.value as SourceOpenMode })
+                            }
+                            aria-label={`Modo de apertura para ${row.name}`}
+                            className="book-paper rounded border border-[#D4CBB9] px-2 py-1 text-[11px] text-[#1E1B18] dark:border-[#3B342C] dark:text-[#EDE8DF]"
+                          >
+                            <option value="embedded">Ventana integrada (sesión persistente)</option>
+                            <option value="external">Navegador externo</option>
+                          </select>
+
+                          <button
+                            type="button"
+                            onClick={() => void handleSaveSourceRow(row)}
+                            className="rounded border border-[#1F4E43] bg-[#EAF2EF] px-2.5 py-1 text-[11px] font-medium text-[#1F4E43] transition-colors hover:bg-[#DCEAE4] dark:border-[#4E9A84] dark:bg-[#1A2D28] dark:text-[#6EC5AD]"
+                          >
+                            Guardar
+                          </button>
+
+                          {!src.isOfficialKobo && (
+                            <button
+                              type="button"
+                              onClick={() => void onDeleteSearchSource(src.id)}
+                              title={`Eliminar ${src.name}`}
+                              aria-label={`Eliminar ${src.name}`}
+                              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[#8E8375] transition-colors hover:bg-red-900/10 hover:text-[#8E2A2A] dark:text-[#857B6E] dark:hover:bg-red-950/50 dark:hover:text-red-400"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+                        <div className="sm:col-span-4">
+                          <label className="mb-0.5 block text-[10px] text-[#756A5C] dark:text-[#9E9588]">
+                            Dominio / URL base
+                          </label>
+                          <input
+                            type="text"
+                            value={row.baseUrl}
+                            onChange={(e) => updateRow({ baseUrl: e.target.value })}
+                            className="book-paper w-full rounded border border-[#D4CBB9] px-2 py-1 font-mono text-[11px] text-[#1E1B18] focus:border-[#1F4E43] focus:outline-none dark:border-[#3B342C] dark:text-[#EDE8DF]"
+                          />
+                        </div>
+                        <div className="sm:col-span-8">
+                          <label className="mb-0.5 block text-[10px] text-[#756A5C] dark:text-[#9E9588]">
+                            Plantilla de búsqueda (usa {'{query}'})
+                          </label>
+                          <input
+                            type="text"
+                            value={row.searchUrlTemplate}
+                            onChange={(e) => updateRow({ searchUrlTemplate: e.target.value })}
+                            className="book-paper w-full rounded border border-[#D4CBB9] px-2 py-1 font-mono text-[11px] text-[#1E1B18] focus:border-[#1F4E43] focus:outline-none dark:border-[#3B342C] dark:text-[#EDE8DF]"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Add custom configurable source */}
+              <div className="space-y-2.5 rounded-lg border border-dashed border-[#CFC5B4] p-4 dark:border-[#3E372F]">
+                <p className="text-xs font-semibold text-[#1E1B18] dark:text-[#F0EBE1]">
+                  Añadir nueva tienda o repositorio configurable
+                </p>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+                  <input
+                    type="text"
+                    value={newSrcName}
+                    onChange={(e) => setNewSrcName(e.target.value)}
+                    placeholder="Nombre (ej. Biblioteca Digital)"
+                    className="book-paper rounded-md border border-[#D4CBB9] px-2.5 py-1.5 text-xs text-[#1E1B18] placeholder:text-[#8E8375] dark:border-[#3B342C] dark:text-[#EDE8DF] sm:col-span-4"
+                  />
+                  <select
+                    value={newSrcCategory}
+                    onChange={(e) => setNewSrcCategory(e.target.value as SearchSourceCategory)}
+                    className="book-paper rounded-md border border-[#D4CBB9] px-2.5 py-1.5 text-xs text-[#1E1B18] dark:border-[#3B342C] dark:text-[#EDE8DF] sm:col-span-3"
+                  >
+                    <option value="repository">Repositorio</option>
+                    <option value="store">Tienda</option>
+                  </select>
+                  <select
+                    value={newSrcEngine}
+                    onChange={(e) => setNewSrcEngine(e.target.value as SearchSourceEngine)}
+                    className="book-paper rounded-md border border-[#D4CBB9] px-2.5 py-1.5 text-xs text-[#1E1B18] dark:border-[#3B342C] dark:text-[#EDE8DF] sm:col-span-3"
+                  >
+                    <option value="html_scrape">Búsqueda directa HTML</option>
+                    <option value="manual_search">Enlace prellenado</option>
+                  </select>
+                  <select
+                    value={newSrcOpenMode}
+                    onChange={(e) => setNewSrcOpenMode(e.target.value as SourceOpenMode)}
+                    className="book-paper rounded-md border border-[#D4CBB9] px-2.5 py-1.5 text-xs text-[#1E1B18] dark:border-[#3B342C] dark:text-[#EDE8DF] sm:col-span-2"
+                  >
+                    <option value="external">Externo</option>
+                    <option value="embedded">Integrado</option>
+                  </select>
+                  <input
+                    type="text"
+                    value={newSrcBaseUrl}
+                    onChange={(e) => setNewSrcBaseUrl(e.target.value)}
+                    placeholder="https://ejemplo.org"
+                    className="book-paper rounded-md border border-[#D4CBB9] px-2.5 py-1.5 font-mono text-xs text-[#1E1B18] placeholder:text-[#8E8375] dark:border-[#3B342C] dark:text-[#EDE8DF] sm:col-span-4"
+                  />
+                  <input
+                    type="text"
+                    value={newSrcTemplate}
+                    onChange={(e) => setNewSrcTemplate(e.target.value)}
+                    placeholder="https://ejemplo.org/?s={query}"
+                    className="book-paper rounded-md border border-[#D4CBB9] px-2.5 py-1.5 font-mono text-xs text-[#1E1B18] placeholder:text-[#8E8375] dark:border-[#3B342C] dark:text-[#EDE8DF] sm:col-span-6"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleAddCustomSource()}
+                    className="inline-flex items-center justify-center gap-1 rounded-md bg-[#1F4E43] px-3 py-1.5 text-xs font-medium text-[#FAF7F0] transition-colors hover:bg-[#173D34] dark:bg-[#2A6859] dark:hover:bg-[#337B6A] sm:col-span-2 whitespace-nowrap"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    Añadir
+                  </button>
+                </div>
+              </div>
             </div>
           )}
         </div>

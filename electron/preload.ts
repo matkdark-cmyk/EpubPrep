@@ -2,6 +2,8 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type {
   AppSettings,
   AppUpdateState,
+  AvailabilityQueryInput,
+  BookAvailabilityResult,
   BookNormalizationProposal,
   CanonicalAlias,
   CollectionRecord,
@@ -11,9 +13,13 @@ import type {
   ExportBatchSummary,
   ExportBookRequest,
   ExportProgressEvent,
+  OpenSourceUrlRequest,
   RestoredSessionPayload,
   ScanResult,
+  SearchSourceConfig,
   SelectedCoverDraft,
+  SeriesCompletenessRequest,
+  SeriesCompletenessResult,
   WatcherDetectedPayload,
   WorkspaceSessionSnapshot,
 } from '../src/types/epub.ts';
@@ -104,6 +110,20 @@ const epubPrepApi: EpubPrepApi = {
     };
   },
   scanWatchedFolderNow: (): Promise<ScanResult> => ipcRenderer.invoke('watcher:scan-now'),
+  checkSeriesCompleteness: (
+    request: SeriesCompletenessRequest
+  ): Promise<SeriesCompletenessResult> => ipcRenderer.invoke('series:check-completeness', request),
+  findBookAvailability: (query: AvailabilityQueryInput): Promise<BookAvailabilityResult> =>
+    ipcRenderer.invoke('availability:find', query),
+  listSearchSources: (): Promise<SearchSourceConfig[]> =>
+    ipcRenderer.invoke('db:list-search-sources'),
+  upsertSearchSource: (
+    source: Omit<SearchSourceConfig, 'updatedAt'>
+  ): Promise<SearchSourceConfig> => ipcRenderer.invoke('db:upsert-search-source', source),
+  deleteSearchSource: (id: string): Promise<boolean> =>
+    ipcRenderer.invoke('db:delete-search-source', id),
+  openSourceUrl: (payload: OpenSourceUrlRequest): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('sources:open-url', payload),
 };
 
 contextBridge.exposeInMainWorld('epubPrep', epubPrepApi);

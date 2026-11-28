@@ -133,6 +133,7 @@ export async function searchOpenLibrary(
         description: '',
         publisher: Array.isArray(doc.publisher) && doc.publisher[0] ? doc.publisher[0].trim() : '',
         date: typeof doc.first_publish_year === 'number' ? String(doc.first_publish_year) : '',
+        firstPublishYear: typeof doc.first_publish_year === 'number' ? doc.first_publish_year : null,
         isbn: pickIsbn(doc.isbn),
         language: mapOpenLibraryLang(doc.language),
         categories: Array.isArray(doc.subject) ? doc.subject.slice(0, 6) : [],

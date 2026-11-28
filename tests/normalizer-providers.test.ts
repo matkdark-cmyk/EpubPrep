@@ -204,10 +204,11 @@ test('los proveedores en paralelo no rompen la app ante fallos, 429 o respuestas
     { fetchFn: flakyFetch, timeoutMs: 3000 }
   );
 
-  assert.equal(combined.statuses.length, 3);
+  assert.equal(combined.statuses.length, 4);
   assert.equal(combined.statuses.find((s) => s.provider === 'appleBooks')?.ok, true);
   assert.equal(combined.statuses.find((s) => s.provider === 'googleBooks')?.ok, false);
   assert.equal(combined.statuses.find((s) => s.provider === 'openLibrary')?.ok, false);
+  assert.equal(combined.statuses.find((s) => s.provider === 'wikidata')?.ok, false);
   assert.equal(combined.matches.length, 1);
 
   const proposal = await normalizeAndSearchBook(
