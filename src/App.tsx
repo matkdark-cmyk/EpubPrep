@@ -7,6 +7,7 @@ import {
   Info,
   Loader2,
   Moon,
+  RefreshCw,
   ScanSearch,
   Search,
   Settings,
@@ -18,6 +19,7 @@ import { BookTable } from './components/BookTable.tsx';
 import { CoverPicker } from './components/CoverPicker.tsx';
 import { ExportModal } from './components/ExportModal.tsx';
 import { SettingsModal } from './components/SettingsModal.tsx';
+import { UpdateModal } from './components/UpdateModal.tsx';
 import { readBrowserEpubFiles } from './lib/browserEpubReader.ts';
 import {
   acceptAllProposalsForBook,
@@ -32,6 +34,7 @@ import {
 } from './lib/reviewHelpers.ts';
 import type {
   AppSettings,
+  AppUpdateState,
   BookDraft,
   BookNormalizationProposal,
   CanonicalAlias,
@@ -44,6 +47,7 @@ import type {
   ProposalFieldName,
   ScanResult,
   SelectedCoverDraft,
+  WorkspaceSessionSnapshot,
 } from './types/epub.ts';
 
 type ThemeMode = 'light' | 'dark';
@@ -108,34 +112,170 @@ export default function App() {
   const [isDragActive, setIsDragActive] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
 
+  // Step 5: Automatic GitHub updates & session restore state
+  const [appVersion, setAppVersion] = useState('0.1.0');
+  const [updateState, setUpdateState] = useState<AppUpdateState>({
+    stage: 'idle',
+    currentVersion: '0.1.0',
+  });
+  const [dismissedAvailableVersion, setDismissedAvailableVersion] = useState<string | null>(null);
+  const [justUpdatedInfo, setJustUpdatedInfo] = useState<{
+    fromVersion: string;
+    toVersion: string;
+    restoredBooksCount: number;
+    restoredDraftsCount: number;
+  } | null>(null);
+  const [isSessionHydrated, setIsSessionHydrated] = useState(false);
+
   const dragCounterRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
 
   const theme = settings.theme;
 
+  const buildCurrentSessionSnapshot = useCallback((): WorkspaceSessionSnapshot => {
+    const draftsByPath: Record<string, BookDraft> = {};
+    const proposalsByPath: Record<string, BookNormalizationProposal> = {};
+    const selectedPaths: string[] = [];
+    const bookPaths: string[] = [];
+
+    for (const book of books) {
+      if (!book.filePath) continue;
+      bookPaths.push(book.filePath);
+      const draft = draftsById[book.id];
+      if (draft) {
+        draftsByPath[book.filePath] = draft;
+      }
+      const proposal = proposalsById[book.id];
+      if (proposal) {
+        proposalsByPath[book.filePath] = proposal;
+      }
+      if (selectedIds.has(book.id)) {
+        selectedPaths.push(book.filePath);
+      }
+    }
+
+    return {
+      version: appVersion,
+      savedAt: new Date().toISOString(),
+      bookPaths,
+      draftsByPath,
+      proposalsByPath,
+      selectedPaths,
+      searchQuery,
+    };
+  }, [appVersion, books, draftsById, proposalsById, searchQuery, selectedIds]);
+
   useEffect(() => {
-    if (!window.epubPrep) return;
+    if (!window.epubPrep) {
+      setIsSessionHydrated(true);
+      return;
+    }
     let active = true;
     void Promise.all([
       window.epubPrep.getSettings(),
       window.epubPrep.listCanonicalAuthors(),
       window.epubPrep.listCanonicalSeries(),
+      window.epubPrep.getAppVersion(),
+      window.epubPrep.getUpdateState(),
+      window.epubPrep.loadSessionSnapshot(),
     ])
-      .then(([savedSettings, authors, series]) => {
+      .then(async ([savedSettings, authors, series, version, currentUpdate, restored]) => {
         if (!active) return;
         setSettings(savedSettings);
         setCanonicalAuthors(authors);
         setCanonicalSeries(series);
+        setAppVersion(version);
+        setUpdateState(currentUpdate);
+
+        let restoredBooksCount = 0;
+        let restoredDraftsCount = 0;
+
+        if (restored.snapshot) {
+          if (restored.snapshot.searchQuery) {
+            setSearchQuery(restored.snapshot.searchQuery);
+          }
+
+          if (restored.snapshot.bookPaths.length > 0 && window.epubPrep) {
+            setIsLoading(true);
+            try {
+              const scanResult = await window.epubPrep.scanPaths(restored.snapshot.bookPaths);
+              if (!active) return;
+
+              const orderedBySnapshot: EpubBook[] = [];
+              const byPath = new Map(scanResult.books.map((b) => [b.filePath, b]));
+              for (const savedPath of restored.snapshot.bookPaths) {
+                const found = byPath.get(savedPath);
+                if (found) orderedBySnapshot.push(found);
+              }
+
+              const nextDrafts: Record<string, BookDraft> = {};
+              const nextProposals: Record<string, BookNormalizationProposal> = {};
+              const nextSelected = new Set<string>();
+              const selectedSet = new Set(restored.snapshot.selectedPaths);
+
+              for (const book of orderedBySnapshot) {
+                const savedDraft = restored.snapshot.draftsByPath[book.filePath];
+                if (savedDraft) {
+                  nextDrafts[book.id] = { ...savedDraft, bookId: book.id };
+                  restoredDraftsCount += 1;
+                } else {
+                  nextDrafts[book.id] = createInitialDraft(book);
+                }
+
+                const savedProposal = restored.snapshot.proposalsByPath[book.filePath];
+                if (savedProposal) {
+                  nextProposals[book.id] = { ...savedProposal, bookId: book.id };
+                }
+
+                if (selectedSet.has(book.filePath)) {
+                  nextSelected.add(book.id);
+                }
+              }
+
+              restoredBooksCount = orderedBySnapshot.length;
+              setBooks(orderedBySnapshot);
+              setDraftsById(nextDrafts);
+              setProposalsById(nextProposals);
+              setSelectedIds(nextSelected);
+            } catch {
+              // Ignore missing files on restore without blocking startup
+            } finally {
+              if (active) setIsLoading(false);
+            }
+          }
+        }
+
+        if (restored.justUpdatedFromVersion && active) {
+          setJustUpdatedInfo({
+            fromVersion: restored.justUpdatedFromVersion,
+            toVersion: restored.currentVersion,
+            restoredBooksCount,
+            restoredDraftsCount,
+          });
+        }
+
+        if (active) {
+          setIsSessionHydrated(true);
+        }
       })
       .catch(() => {
-        // Keep defaults cleanly
+        if (active) setIsSessionHydrated(true);
       });
 
     return () => {
       active = false;
     };
   }, []);
+
+  // Auto-save active workspace session snapshot (debounced) so an update/restart never loses progress
+  useEffect(() => {
+    if (!window.epubPrep || !isSessionHydrated) return;
+    const timer = window.setTimeout(() => {
+      void window.epubPrep?.saveSessionSnapshot(buildCurrentSessionSnapshot());
+    }, 600);
+    return () => window.clearTimeout(timer);
+  }, [buildCurrentSessionSnapshot, isSessionHydrated]);
 
   // Subscribe to real-time export progress events from Electron main process
   useEffect(() => {
@@ -147,6 +287,47 @@ export default function App() {
       }));
     });
     return unsubscribe;
+  }, []);
+
+  // Subscribe to live GitHub Releases updater status events
+  useEffect(() => {
+    if (!window.epubPrep) return;
+    const unsubscribe = window.epubPrep.onUpdateState((nextState) => {
+      setUpdateState(nextState);
+      if (nextState.stage === 'available') {
+        setDismissedAvailableVersion(null);
+      }
+    });
+    return unsubscribe;
+  }, []);
+
+  const handleCheckForUpdates = useCallback(async () => {
+    if (!window.epubPrep) {
+      setUpdateState({
+        stage: 'unavailable',
+        currentVersion: appVersion,
+        message:
+          'Las actualizaciones automáticas desde GitHub se ejecutan en la aplicación instalada de Windows (.exe).',
+      });
+      return;
+    }
+    setDismissedAvailableVersion(null);
+    await window.epubPrep.checkForUpdates();
+  }, [appVersion]);
+
+  const handleAcceptUpdate = useCallback(async () => {
+    if (!window.epubPrep) return;
+    // Flush the exact current workspace state to disk BEFORE downloading & restarting
+    await window.epubPrep.saveSessionSnapshot({
+      ...buildCurrentSessionSnapshot(),
+      updatedBeforeRestart: true,
+    });
+    await window.epubPrep.acceptAndInstallUpdate();
+  }, [buildCurrentSessionSnapshot]);
+
+  const handleDismissJustUpdated = useCallback(() => {
+    setJustUpdatedInfo(null);
+    void window.epubPrep?.clearUpdateRestoredFlag();
   }, []);
 
   useEffect(() => {
@@ -817,9 +998,12 @@ export default function App() {
       {/* Top Bar */}
       <header className="book-paper sticky top-0 z-30 border-b border-[#DDD4C5] backdrop-blur-sm dark:border-[#332D27]">
         <div className="mx-auto flex h-16 max-w-[1440px] items-center justify-between gap-8 px-6">
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2.5 shrink-0">
             <span className="font-display text-xl font-bold tracking-tight text-[#1E1B18] dark:text-[#F2EDE4] whitespace-nowrap">
               EpubPrep
+            </span>
+            <span className="font-mono text-[11px] text-[#7D7264] dark:text-[#968D80] tabular-nums">
+              v{appVersion}
             </span>
           </div>
 
@@ -866,6 +1050,30 @@ export default function App() {
             >
               <FolderOpen className="h-4 w-4" />
               Abrir carpeta
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleCheckForUpdates()}
+              disabled={
+                isExporting ||
+                updateState.stage === 'checking' ||
+                updateState.stage === 'downloading' ||
+                updateState.stage === 'installing'
+              }
+              aria-label="Buscar actualizaciones en GitHub"
+              title="Buscar actualizaciones en GitHub"
+              className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-[#D4CBB9] bg-[#F6F1E7] text-[#5C5347] transition-colors hover:bg-[#ECE4D5] hover:text-[#1E1B18] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1F4E43] disabled:opacity-60 dark:border-[#3E372F] dark:bg-[#27231E] dark:text-[#C4BBB0] dark:hover:bg-[#322D27] dark:hover:text-[#F0EBE1] shrink-0"
+            >
+              <RefreshCw
+                className={`h-4 w-4 ${
+                  updateState.stage === 'checking' ||
+                  updateState.stage === 'downloading' ||
+                  updateState.stage === 'installing'
+                    ? 'animate-spin text-[#1F4E43] dark:text-[#6EC5AD]'
+                    : ''
+                }`}
+              />
             </button>
 
             <button
@@ -1118,6 +1326,23 @@ export default function App() {
           onClose={handleCloseExportModal}
         />
       )}
+
+      {/* Step 5: Automatic GitHub Updates Popup, Live Progress & Post-Update Confirmation */}
+      <UpdateModal
+        updateState={updateState}
+        dismissedAvailableVersion={dismissedAvailableVersion}
+        justUpdatedInfo={justUpdatedInfo}
+        onAcceptUpdate={() => void handleAcceptUpdate()}
+        onDismissAvailable={() => setDismissedAvailableVersion(updateState.availableVersion ?? null)}
+        onRetryCheck={() => void handleCheckForUpdates()}
+        onDismissStatus={() =>
+          setUpdateState((prev) => ({
+            stage: 'idle',
+            currentVersion: prev.currentVersion,
+          }))
+        }
+        onDismissJustUpdated={handleDismissJustUpdated}
+      />
     </div>
   );
 }

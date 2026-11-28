@@ -17,7 +17,7 @@ await Promise.all([
     platform: 'node',
     format: 'cjs',
     target: 'node20',
-    external: ['electron', 'sharp', 'better-sqlite3'],
+    external: ['electron', 'electron-updater', 'sharp', 'better-sqlite3'],
     sourcemap: true,
   }),
   build({

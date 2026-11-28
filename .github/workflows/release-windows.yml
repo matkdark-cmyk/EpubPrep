@@ -1,0 +1,73 @@
+name: Compilar y Publicar EpubPrep (Windows)
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-windows-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release-windows:
+    name: Windows x64 (.exe Instalador + Portátil + Auto-Update)
+    runs-on: windows-latest
+
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Instalar dependencias
+        run: npm install
+
+      - name: Generar íconos de Windows (.ico y .png)
+        run: npm run build:icon
+
+      - name: Verificación estricta de TypeScript
+        run: npm run typecheck
+
+      - name: Ejecutar suite completa de pruebas automatizadas
+        run: npm run test
+
+      - name: Calcular versión automática de lanzamiento
+        id: version
+        shell: pwsh
+        run: |
+          $pkg = Get-Content package.json -Raw | ConvertFrom-Json
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -match '^v(\d+\.\d+\.\d+)') {
+            $releaseVersion = $Matches[1]
+          } else {
+            $parts = $pkg.version.Split('.')
+            $major = $parts[0]
+            $minor = $parts[1]
+            $releaseVersion = "$major.$minor.$env:GITHUB_RUN_NUMBER"
+          }
+          $pkg.version = $releaseVersion
+          $pkg | ConvertTo-Json -Depth 20 | Set-Content package.json -Encoding UTF8
+          Write-Output "VERSION=$releaseVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Versión de lanzamiento Windows: v$releaseVersion"
+
+      - name: Compilar aplicación (Vite + Electron)
+        run: npm run build
+
+      - name: Verificar binarios nativos Windows (better-sqlite3 y sharp)
+        run: node scripts/prepare-win-natives.mjs
+
+      - name: Empaquetar instalador NSIS + Portátil y publicar en GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npx electron-builder --win --x64 --config electron-builder.yml --publish always

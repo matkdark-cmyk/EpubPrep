@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type {
   AppSettings,
+  AppUpdateState,
   BookNormalizationProposal,
   CanonicalAlias,
   DirectoryAccessResult,
@@ -9,8 +10,10 @@ import type {
   ExportBatchSummary,
   ExportBookRequest,
   ExportProgressEvent,
+  RestoredSessionPayload,
   ScanResult,
   SelectedCoverDraft,
+  WorkspaceSessionSnapshot,
 } from '../src/types/epub.ts';
 
 const epubPrepApi: EpubPrepApi = {
@@ -66,6 +69,25 @@ const epubPrepApi: EpubPrepApi = {
       ipcRenderer.removeListener('epub:export-progress', handler);
     };
   },
+  getAppVersion: (): Promise<string> => ipcRenderer.invoke('app:get-version'),
+  getUpdateState: (): Promise<AppUpdateState> => ipcRenderer.invoke('updater:get-state'),
+  checkForUpdates: (): Promise<AppUpdateState> => ipcRenderer.invoke('updater:check'),
+  acceptAndInstallUpdate: (): Promise<void> => ipcRenderer.invoke('updater:accept-and-install'),
+  onUpdateState: (listener: (state: AppUpdateState) => void): (() => void) => {
+    const handler = (_ipcEvent: Electron.IpcRendererEvent, payload: AppUpdateState) => {
+      listener(payload);
+    };
+    ipcRenderer.on('updater:status', handler);
+    return () => {
+      ipcRenderer.removeListener('updater:status', handler);
+    };
+  },
+  saveSessionSnapshot: (snapshot: WorkspaceSessionSnapshot): Promise<void> =>
+    ipcRenderer.invoke('session:save-snapshot', snapshot),
+  loadSessionSnapshot: (): Promise<RestoredSessionPayload> =>
+    ipcRenderer.invoke('session:load-snapshot'),
+  clearUpdateRestoredFlag: (): Promise<void> =>
+    ipcRenderer.invoke('session:clear-updated-flag'),
 };
 
 contextBridge.exposeInMainWorld('epubPrep', epubPrepApi);

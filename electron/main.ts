@@ -11,17 +11,29 @@ import {
   exportApprovedBatch,
 } from './epub/writer.ts';
 import { normalizeAndSearchBatch } from './normalizer/rules.ts';
+import {
+  createAutoUpdaterController,
+  type AutoUpdaterController,
+} from './updater/autoUpdater.ts';
+import {
+  clearJustUpdatedFlag,
+  loadWorkspaceSession,
+  saveWorkspaceSession,
+} from './updater/sessionStore.ts';
 import { testDirectoryAccessPath } from './utils/fsCheck.ts';
 import type {
   AppSettings,
+  AppUpdateState,
   BookNormalizationProposal,
   CanonicalAlias,
   DirectoryAccessResult,
   EpubBook,
   ExportBatchSummary,
   ExportBookRequest,
+  RestoredSessionPayload,
   ScanResult,
   SelectedCoverDraft,
+  WorkspaceSessionSnapshot,
 } from '../src/types/epub.ts';
 
 const isDev = Boolean(process.env.VITE_DEV_SERVER_URL);
@@ -29,6 +41,7 @@ const isSmokeTest = process.argv.includes('--smoke-test') || process.env.ELECTRO
 
 let mainWindow: BrowserWindow | null = null;
 let db: EpubPrepDatabase | null = null;
+let updater: AutoUpdaterController | null = null;
 let isHandlingFatalError = false;
 
 function appendErrorLog(scope: string, error: unknown): void {
@@ -359,6 +372,53 @@ function registerIpcHandlers(): void {
       });
     }
   );
+
+  // Step 5: Automatic GitHub Releases updater & session-preserving restart IPC
+  ipcMain.handle('app:get-version', (): string => app.getVersion());
+
+  ipcMain.handle('updater:get-state', (): AppUpdateState => {
+    return (
+      updater?.getState() ?? {
+        stage: 'idle',
+        currentVersion: app.getVersion(),
+      }
+    );
+  });
+
+  ipcMain.handle('updater:check', async (): Promise<AppUpdateState> => {
+    if (!updater) {
+      return {
+        stage: 'unavailable',
+        currentVersion: app.getVersion(),
+        message: 'Actualizador no inicializado.',
+      };
+    }
+    return updater.checkForUpdates(true);
+  });
+
+  ipcMain.handle('updater:accept-and-install', async (): Promise<void> => {
+    if (!updater) return;
+    await updater.acceptAndInstallUpdate();
+  });
+
+  ipcMain.handle(
+    'session:save-snapshot',
+    async (_event, snapshot: unknown): Promise<void> => {
+      if (!snapshot || typeof snapshot !== 'object') return;
+      await saveWorkspaceSession(
+        app.getPath('userData'),
+        snapshot as WorkspaceSessionSnapshot
+      );
+    }
+  );
+
+  ipcMain.handle('session:load-snapshot', async (): Promise<RestoredSessionPayload> => {
+    return loadWorkspaceSession(app.getPath('userData'), app.getVersion());
+  });
+
+  ipcMain.handle('session:clear-updated-flag', async (): Promise<void> => {
+    await clearJustUpdatedFlag(app.getPath('userData'), app.getVersion());
+  });
 }
 
 async function createMainWindow(): Promise<void> {
@@ -487,9 +547,17 @@ if (!hasSingleInstanceLock) {
   app.whenReady().then(async () => {
     await cleanupOrphanedTempFiles(undefined, 60 * 60 * 1000);
     getDb();
+    updater = createAutoUpdaterController({
+      getMainWindow: () => mainWindow,
+      onBeforeQuitForUpdate: () => finalizeResources(),
+      onLogError: appendErrorLog,
+    });
     registerSecurityHeaders();
     registerIpcHandlers();
     await createMainWindow();
+    if (!isSmokeTest) {
+      updater.startAutomaticSchedule();
+    }
 
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) {
@@ -500,6 +568,7 @@ if (!hasSingleInstanceLock) {
 }
 
 function finalizeResources(): void {
+  updater?.stop();
   cleanupTempFilesSync();
   if (db) {
     try {

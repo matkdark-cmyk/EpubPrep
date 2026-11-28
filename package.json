@@ -4,6 +4,10 @@
   "version": "0.1.0",
   "description": "Limpieza, normalización en español y empaquetado seguro de EPUB para Calibre-Web Automated y Kobo.",
   "author": "EpubPrep",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/matkdark-cmyk/EpubPrep.git"
+  },
   "type": "module",
   "main": "dist-electron/main.cjs",
   "scripts": {
@@ -23,6 +27,7 @@
   },
   "dependencies": {
     "better-sqlite3": "^13.2.0",
+    "electron-updater": "^6.8.11",
     "fast-xml-parser": "^5.12.1",
     "jszip": "^3.10.2",
     "lucide-react": "^0.546.0",

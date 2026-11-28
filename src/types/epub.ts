@@ -217,6 +217,47 @@ export interface ExportBatchSummary {
   results: ExportBookResult[];
 }
 
+export type UpdateStage =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'not-available'
+  | 'downloading'
+  | 'installing'
+  | 'error'
+  | 'unavailable';
+
+export interface AppUpdateState {
+  stage: UpdateStage;
+  currentVersion: string;
+  availableVersion?: string;
+  releaseDate?: string;
+  releaseNotes?: string;
+  percent?: number;
+  transferredBytes?: number;
+  totalBytes?: number;
+  bytesPerSecond?: number;
+  message?: string;
+  error?: string;
+}
+
+export interface WorkspaceSessionSnapshot {
+  version: string;
+  savedAt: string;
+  updatedBeforeRestart?: boolean;
+  bookPaths: string[];
+  draftsByPath: Record<string, BookDraft>;
+  proposalsByPath: Record<string, BookNormalizationProposal>;
+  selectedPaths: string[];
+  searchQuery: string;
+}
+
+export interface RestoredSessionPayload {
+  snapshot: WorkspaceSessionSnapshot | null;
+  currentVersion: string;
+  justUpdatedFromVersion: string | null;
+}
+
 export interface EpubPrepApi {
   readonly isElectron: true;
   selectFiles: () => Promise<ScanResult>;
@@ -238,6 +279,14 @@ export interface EpubPrepApi {
   readLocalCoverImage: (filePath: string) => Promise<SelectedCoverDraft>;
   exportBooks: (items: ExportBookRequest[]) => Promise<ExportBatchSummary>;
   onExportProgress: (listener: (event: ExportProgressEvent) => void) => () => void;
+  getAppVersion: () => Promise<string>;
+  getUpdateState: () => Promise<AppUpdateState>;
+  checkForUpdates: () => Promise<AppUpdateState>;
+  acceptAndInstallUpdate: () => Promise<void>;
+  onUpdateState: (listener: (state: AppUpdateState) => void) => () => void;
+  saveSessionSnapshot: (snapshot: WorkspaceSessionSnapshot) => Promise<void>;
+  loadSessionSnapshot: () => Promise<RestoredSessionPayload>;
+  clearUpdateRestoredFlag: () => Promise<void>;
 }
 
 declare global {
