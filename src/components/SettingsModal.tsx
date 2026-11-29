@@ -93,7 +93,7 @@ const PROVIDER_DEFAULTS: Record<AiProviderType, { baseUrl: string; model: string
 };
 
 const OPENAI_COMPAT_PRESETS: Array<{ label: string; baseUrl: string; model: string }> = [
-  { label: 'OpenCode Zen', baseUrl: 'https://opencode.ai/zen/v1', model: 'gpt-4o-mini' },
+  { label: 'OpenCode Go', baseUrl: 'https://opencode.ai/inference/go/openai/v1', model: 'kimi-k3' },
   { label: 'Ollama local', baseUrl: 'http://localhost:11434/v1', model: 'llama3.1' },
   { label: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1', model: 'openai/gpt-4o-mini' },
   { label: 'OpenAI', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },

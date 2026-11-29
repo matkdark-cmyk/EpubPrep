@@ -571,6 +571,7 @@ export interface AiChatMessage {
 
 export interface AiChatRequest {
   message: string;
+  sessionId?: string;
   books: EpubBook[];
   draftsById: Record<string, BookDraft>;
   proposalsById: Record<string, BookNormalizationProposal>;

@@ -129,6 +129,17 @@ function makeMessageId(prefix: string): string {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 }
 
+function createChatSessionUuid(): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID();
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === 'x' ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
+
 /**
  * Shared assistant state hook designed for Prompt 4 (AssistantDrawer) and Prompt 5
  * (Mascot + Floating Cloud) without duplicating state, IPC, persona mode, or proactive logic.
@@ -155,6 +166,7 @@ export function useAssistant({
   const [isExportSuccessActive, setIsExportSuccessActive] = useState(false);
   const [seenProactiveSignature, setSeenProactiveSignature] = useState('');
   const exportSuccessTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const sessionIdRef = useRef<string>(createChatSessionUuid());
 
   // Hydrate sanitized AI settings view, active persona mode & mascot prefs from Electron main on boot
   useEffect(() => {
@@ -406,6 +418,7 @@ export function useAssistant({
 
         const response = await window.epubPrep.sendAiChatMessage({
           message: text,
+          sessionId: sessionIdRef.current,
           books,
           draftsById,
           proposalsById,
@@ -641,6 +654,7 @@ export function useAssistant({
   );
 
   const resetChat = useCallback(async () => {
+    sessionIdRef.current = createChatSessionUuid();
     setMessages([]);
     setLastError(null);
     if (window.epubPrep) {

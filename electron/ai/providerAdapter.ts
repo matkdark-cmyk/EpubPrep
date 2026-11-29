@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { GoogleGenAI, Type, type FunctionDeclaration } from '@google/genai';
 import type { AiConnectionTestResult, AiProviderType } from '../../src/types/epub.ts';
 import type { FetchLike } from '../providers/appleBooks.ts';
@@ -39,6 +40,7 @@ export interface UnifiedCompletionRequest {
   tools?: UnifiedToolDefinition[];
   jsonMode?: boolean;
   maxTokens?: number;
+  sessionId?: string;
 }
 
 export interface UnifiedCompletionResponse {
@@ -57,6 +59,19 @@ export interface ProviderAdapterOptions {
 }
 
 const DEFAULT_TIMEOUT_MS = 25000;
+
+export const OPENCODE_USER_AGENT = 'epubprep/1.0';
+export const OPENCODE_DIAGNOSTIC_SESSION_ID = '00000000-0000-4000-8000-000000000001';
+
+export function isOpenCodeEndpoint(baseUrl: string): boolean {
+  try {
+    const parsed = new URL(baseUrl.trim());
+    const host = parsed.hostname.toLowerCase();
+    return host === 'opencode.ai' || host.endsWith('.opencode.ai');
+  } catch {
+    return false;
+  }
+}
 
 export function isLocalOpenAiEndpoint(baseUrl: string): boolean {
   try {
@@ -255,6 +270,10 @@ async function callOpenAiCompatible(
   };
   if (config.apiKey.trim()) {
     headers.Authorization = `Bearer ${config.apiKey.trim()}`;
+  }
+  if (isOpenCodeEndpoint(config.baseUrl)) {
+    headers['User-Agent'] = OPENCODE_USER_AGENT;
+    headers['x-opencode-session'] = request.sessionId?.trim() || randomUUID();
   }
 
   const useTools = !disableNativeTools && Array.isArray(request.tools) && request.tools.length > 0;
@@ -581,6 +600,7 @@ export async function testAiProviderConnection(
         systemPrompt: 'Responde únicamente con la palabra OK.',
         messages: [{ role: 'user', content: 'Ping de conexión.' }],
         maxTokens: 16,
+        sessionId: OPENCODE_DIAGNOSTIC_SESSION_ID,
       },
       { ...options, timeoutMs: options.timeoutMs ?? 12000 }
     );

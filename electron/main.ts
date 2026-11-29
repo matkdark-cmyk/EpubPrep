@@ -850,6 +850,7 @@ function registerIpcHandlers(): void {
     const settings = getDb().getSettings();
     return getAiChatService().handleChatMessage({
       message: typeof req?.message === 'string' ? req.message : '',
+      sessionId: typeof req?.sessionId === 'string' ? req.sessionId : undefined,
       books: Array.isArray(req?.books) ? req.books : [],
       draftsById: req?.draftsById && typeof req.draftsById === 'object' ? req.draftsById : {},
       proposalsById:

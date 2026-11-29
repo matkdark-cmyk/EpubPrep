@@ -12,7 +12,11 @@ import {
 import {
   completeWithAiProvider,
   isAiProviderConfigured,
+  isOpenCodeEndpoint,
+  OPENCODE_DIAGNOSTIC_SESSION_ID,
+  OPENCODE_USER_AGENT,
   parseStructuredToolFallback,
+  testAiProviderConnection,
 } from '../electron/ai/providerAdapter.ts';
 import { AiSecretStore, type DecryptedAiConfig } from '../electron/ai/secretStore.ts';
 import {
@@ -462,3 +466,69 @@ test('Public repository security check: zero hardcoded API keys or secret phrase
     }
   }
 });
+
+test('OpenCode endpoints automatically receive User-Agent epubprep/1.0 and stable/diagnostic x-opencode-session headers', async () => {
+  assert.equal(isOpenCodeEndpoint('https://opencode.ai/inference/go/openai/v1'), true);
+  assert.equal(isOpenCodeEndpoint('https://api.opencode.ai/v1'), true);
+  assert.equal(isOpenCodeEndpoint('https://api.openai.com/v1'), false);
+  assert.equal(isOpenCodeEndpoint('http://localhost:11434/v1'), false);
+
+  const capturedHeaders: Array<Record<string, string>> = [];
+  const mockFetch = async (_url: string, init?: RequestInit) => {
+    capturedHeaders.push({ ...((init?.headers ?? {}) as Record<string, string>) });
+    return new Response(
+      JSON.stringify({
+        choices: [{ message: { content: 'OK' } }],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  };
+
+  const openCodeConfig: DecryptedAiConfig = {
+    provider: 'openai_compatible',
+    baseUrl: 'https://opencode.ai/inference/go/openai/v1',
+    model: 'kimi-k3',
+    apiKey: 'mock-opencode-key',
+    assistantName: 'Nova',
+    wakeAssistantPhrase: '',
+    returnLibraryPhrase: 'vuelve a la biblioteca',
+    proactiveSuggestionsEnabled: true,
+    encryptionBackend: 'safeStorage',
+    updatedAt: '',
+  };
+
+  // 1. Chat completion with explicit session UUID sends exact User-Agent & x-opencode-session
+  const sessionUuid = '11111111-2222-4333-8444-555555555555';
+  await completeWithAiProvider(
+    openCodeConfig,
+    {
+      systemPrompt: 'Test',
+      messages: [{ role: 'user', content: 'Hola' }],
+      sessionId: sessionUuid,
+    },
+    { fetchFn: mockFetch }
+  );
+  assert.equal(capturedHeaders[0]['User-Agent'], OPENCODE_USER_AGENT);
+  assert.equal(capturedHeaders[0]['User-Agent'], 'epubprep/1.0');
+  assert.equal(capturedHeaders[0]['x-opencode-session'], sessionUuid);
+
+  // 2. Diagnostic connection test sends fixed OPENCODE_DIAGNOSTIC_SESSION_ID
+  const pingRes = await testAiProviderConnection(openCodeConfig, { fetchFn: mockFetch });
+  assert.equal(pingRes.ok, true);
+  assert.equal(capturedHeaders[1]['User-Agent'], 'epubprep/1.0');
+  assert.equal(capturedHeaders[1]['x-opencode-session'], OPENCODE_DIAGNOSTIC_SESSION_ID);
+
+  // 3. Non-OpenCode OpenAI-compatible provider does NOT receive x-opencode-session
+  await completeWithAiProvider(
+    { ...openCodeConfig, baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
+    {
+      systemPrompt: 'Test',
+      messages: [{ role: 'user', content: 'Hola' }],
+      sessionId: sessionUuid,
+    },
+    { fetchFn: mockFetch }
+  );
+  assert.equal(capturedHeaders[2]['x-opencode-session'], undefined);
+  assert.equal(capturedHeaders[2]['User-Agent'], undefined);
+});
+

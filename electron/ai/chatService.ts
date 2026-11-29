@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type {
   AiChatRequest,
   AiChatResponse,
@@ -30,6 +31,7 @@ export class AiChatService {
   private readonly persona: PersonaManager;
   private readonly adapterOptions: ProviderAdapterOptions;
   private history: UnifiedChatMessage[] = [];
+  private sessionId: string = randomUUID();
 
   constructor(options: {
     secretStore: AiSecretStore;
@@ -51,6 +53,7 @@ export class AiChatService {
 
   public resetSession(): { mode: AiPersonaMode } {
     this.history = [];
+    this.sessionId = randomUUID();
     const mode = this.persona.resetToLibrarian();
     return { mode };
   }
@@ -127,12 +130,14 @@ export class AiChatService {
     ];
 
     try {
+      const effectiveSessionId = request.sessionId?.trim() || this.sessionId;
       const completion = await completeWithAiProvider(
         config,
         {
           systemPrompt,
           messages: nextMessages,
           tools: activeMode === 'librarian' ? LIBRARY_TOOL_DEFINITIONS : undefined,
+          sessionId: effectiveSessionId,
         },
         this.adapterOptions
       );
