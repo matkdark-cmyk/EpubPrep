@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { Fragment, type ReactNode, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   BookOpen,
@@ -93,6 +93,225 @@ export const LIBRARIAN_QUICK_QUESTIONS: ReadonlyArray<{
     prompt: 'Revisa la ortografía y mayúsculas de los títulos en español y prepara la confirmación de envío al NAS.',
   },
 ];
+
+type AssistantBubbleTone = 'default' | 'mode' | 'error';
+
+const INLINE_MARKDOWN_TOKEN_RE = /(`[^`\n]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|\*[^*\n]+\*)/g;
+
+function getInlineToneClasses(tone: AssistantBubbleTone): {
+  strong: string;
+  code: string;
+  pre: string;
+} {
+  if (tone === 'error') {
+    return {
+      strong: 'font-extrabold text-[#571612] dark:text-[#FFE4E1]',
+      code: 'rounded bg-[#F3DFDC] px-1.5 py-0.5 font-mono text-[13.5px] font-semibold text-[#5E1A16] break-words dark:bg-[#3E2220] dark:text-[#FFD8D4]',
+      pre: 'my-1.5 max-w-full whitespace-pre-wrap break-words rounded-lg border border-[#E1C1BC] bg-[#F6E6E3] px-3 py-2 font-mono text-[13.5px] font-semibold leading-snug text-[#5E1A16] dark:border-[#6A3531] dark:bg-[#231211] dark:text-[#FFD8D4]',
+    };
+  }
+  if (tone === 'mode') {
+    return {
+      strong: 'font-extrabold text-indigo-950 dark:text-white',
+      code: 'rounded bg-indigo-100/90 px-1.5 py-0.5 font-mono text-[13.5px] font-semibold text-indigo-950 break-words dark:bg-indigo-900/70 dark:text-indigo-100',
+      pre: 'my-1.5 max-w-full whitespace-pre-wrap break-words rounded-lg border border-indigo-200 bg-indigo-100/70 px-3 py-2 font-mono text-[13.5px] font-semibold leading-snug text-indigo-950 dark:border-indigo-700/70 dark:bg-indigo-950/80 dark:text-indigo-100',
+    };
+  }
+  return {
+    strong: 'font-extrabold text-[#0F0D0A] dark:text-[#FFFFFF]',
+    code: 'rounded bg-[#ECE3D3] px-1.5 py-0.5 font-mono text-[13.5px] font-semibold text-[#153C33] break-words dark:bg-[#181512] dark:text-[#86DFC7]',
+    pre: 'my-1.5 max-w-full whitespace-pre-wrap break-words rounded-lg border border-[#D8CEBC] bg-[#F0E9DC] px-3 py-2 font-mono text-[13.5px] font-semibold leading-snug text-[#153C33] dark:border-[#3D362E] dark:bg-[#171411] dark:text-[#86DFC7]',
+  };
+}
+
+function renderInlineMarkdown(text: string, tone: AssistantBubbleTone, keyPrefix: string): ReactNode[] {
+  const styles = getInlineToneClasses(tone);
+  const nodes: ReactNode[] = [];
+  let lastIndex = 0;
+  let tokenIndex = 0;
+
+  for (const match of text.matchAll(INLINE_MARKDOWN_TOKEN_RE)) {
+    const index = match.index ?? 0;
+    if (index > lastIndex) {
+      nodes.push(text.slice(lastIndex, index));
+    }
+
+    const token = match[0];
+    if (token.startsWith('`') && token.endsWith('`') && token.length >= 2) {
+      nodes.push(
+        <code key={`${keyPrefix}-code-${tokenIndex}`} className={styles.code}>
+          {token.slice(1, -1)}
+        </code>
+      );
+    } else if (
+      ((token.startsWith('**') && token.endsWith('**')) ||
+        (token.startsWith('__') && token.endsWith('__'))) &&
+      token.length >= 4
+    ) {
+      nodes.push(
+        <strong key={`${keyPrefix}-strong-${tokenIndex}`} className={styles.strong}>
+          {token.slice(2, -2)}
+        </strong>
+      );
+    } else if (token.startsWith('*') && token.endsWith('*') && token.length >= 2) {
+      nodes.push(
+        <em key={`${keyPrefix}-em-${tokenIndex}`} className="italic">
+          {token.slice(1, -1)}
+        </em>
+      );
+    } else {
+      nodes.push(token);
+    }
+
+    lastIndex = index + token.length;
+    tokenIndex += 1;
+  }
+
+  if (lastIndex < text.length) {
+    nodes.push(text.slice(lastIndex));
+  }
+
+  return nodes;
+}
+
+function AssistantMessageContent({
+  content,
+  tone,
+}: {
+  content: string;
+  tone: AssistantBubbleTone;
+}) {
+  const styles = getInlineToneClasses(tone);
+  const lines = content.replace(/\r\n/g, '\n').split('\n');
+  const blocks: ReactNode[] = [];
+  let i = 0;
+  let blockKey = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+
+    // Skip blank separator lines
+    if (line.trim() === '') {
+      i += 1;
+      continue;
+    }
+
+    // Fenced code block (``` ... ```)
+    if (line.trim().startsWith('```')) {
+      const codeLines: string[] = [];
+      i += 1;
+      while (i < lines.length && !lines[i].trim().startsWith('```')) {
+        codeLines.push(lines[i]);
+        i += 1;
+      }
+      if (i < lines.length && lines[i].trim().startsWith('```')) {
+        i += 1;
+      }
+      blocks.push(
+        <pre key={`b-${blockKey++}`} className={styles.pre}>
+          <code className="font-mono text-[13.5px] font-semibold">{codeLines.join('\n')}</code>
+        </pre>
+      );
+      continue;
+    }
+
+    // Short heading (#, ##, ###, ####) kept at 15px font-semibold
+    const headingMatch = line.match(/^\s*#{1,4}\s+(.+)$/);
+    if (headingMatch) {
+      blocks.push(
+        <p
+          key={`b-${blockKey++}`}
+          className="text-[15px] font-semibold leading-relaxed break-words"
+        >
+          {renderInlineMarkdown(headingMatch[1].trim(), tone, `h-${blockKey}`)}
+        </p>
+      );
+      i += 1;
+      continue;
+    }
+
+    // Unordered list (-, *, •)
+    if (/^\s*[-*•]\s+/.test(line)) {
+      const items: string[] = [];
+      while (i < lines.length) {
+        const m = lines[i].match(/^\s*[-*•]\s+(.+)$/);
+        if (!m) break;
+        items.push(m[1]);
+        i += 1;
+      }
+      blocks.push(
+        <ul
+          key={`b-${blockKey++}`}
+          className="list-disc space-y-1 pl-5 text-[15px] font-semibold leading-relaxed"
+        >
+          {items.map((item, idx) => (
+            <li key={idx} className="break-words">
+              {renderInlineMarkdown(item, tone, `ul-${blockKey}-${idx}`)}
+            </li>
+          ))}
+        </ul>
+      );
+      continue;
+    }
+
+    // Ordered list (1. / 1))
+    const firstOrdered = line.match(/^\s*(\d+)[.)]\s+(.+)$/);
+    if (firstOrdered) {
+      const startNum = Number.parseInt(firstOrdered[1], 10) || 1;
+      const items: string[] = [];
+      while (i < lines.length) {
+        const m = lines[i].match(/^\s*\d+[.)]\s+(.+)$/);
+        if (!m) break;
+        items.push(m[1]);
+        i += 1;
+      }
+      blocks.push(
+        <ol
+          key={`b-${blockKey++}`}
+          start={startNum}
+          className="list-decimal space-y-1 pl-5 text-[15px] font-semibold leading-relaxed"
+        >
+          {items.map((item, idx) => (
+            <li key={idx} className="break-words">
+              {renderInlineMarkdown(item, tone, `ol-${blockKey}-${idx}`)}
+            </li>
+          ))}
+        </ol>
+      );
+      continue;
+    }
+
+    // Standard paragraph (collect consecutive normal lines until blank/block delimiter)
+    const paraLines: string[] = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() !== '' &&
+      !lines[i].trim().startsWith('```') &&
+      !/^\s*#{1,4}\s+/.test(lines[i]) &&
+      !/^\s*[-*•]\s+/.test(lines[i]) &&
+      !/^\s*\d+[.)]\s+/.test(lines[i])
+    ) {
+      paraLines.push(lines[i]);
+      i += 1;
+    }
+
+    blocks.push(
+      <p
+        key={`b-${blockKey++}`}
+        className="text-[15px] font-semibold leading-relaxed break-words"
+      >
+        {paraLines.map((pLine, idx) => (
+          <Fragment key={idx}>
+            {idx > 0 && <br />}
+            {renderInlineMarkdown(pLine, tone, `p-${blockKey}-${idx}`)}
+          </Fragment>
+        ))}
+      </p>
+    );
+  }
+
+  return <div className="min-w-0 space-y-2">{blocks}</div>;
+}
 
 /**
  * Floating context cloud anchored directly above the animated worm mascot.
@@ -208,12 +427,12 @@ export function AssistantCloud({
           : 'border-[#CFC5B4] dark:border-[#3D362E]'
       } ${
         isExpanded
-          ? 'h-[min(74vh,640px)] w-[min(92vw,520px)]'
-          : 'h-[min(64vh,500px)] w-[min(92vw,390px)]'
+          ? 'h-[min(76vh,660px)] w-[min(92vw,540px)]'
+          : 'h-[min(66vh,520px)] w-[min(92vw,410px)]'
       }`}
     >
       {/* 1. Header */}
-      <header className="flex items-center justify-between gap-2 border-b border-[#DDD4C5] px-4 py-3 dark:border-[#332D27]">
+      <header className="flex shrink-0 items-center justify-between gap-2 border-b border-[#DDD4C5] px-4 py-3 dark:border-[#332D27]">
         <div className="flex min-w-0 items-center gap-2.5">
           <div
             className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border ${
@@ -287,7 +506,7 @@ export function AssistantCloud({
       </header>
 
       {/* 2. Top Zone: Context Quick Questions / Mode Action / Sleeping Card */}
-      <div className="border-b border-[#E5DDD0] bg-[#F4EEE2]/70 px-4 py-2.5 dark:border-[#2E2923] dark:bg-[#1B1815]">
+      <div className="shrink-0 border-b border-[#E5DDD0] bg-[#F4EEE2]/70 px-4 py-2.5 dark:border-[#2E2923] dark:bg-[#1B1815]">
         {isSleeping ? (
           <div className="space-y-2.5" data-testid="assistant-sleeping-panel">
             <p className="text-xs leading-relaxed text-[#4C443B] dark:text-[#C4BBB0]">
@@ -354,7 +573,7 @@ export function AssistantCloud({
       </div>
 
       {/* 3. Center Zone: Scrollable Conversation, Proactive 1-Click Cards & Confirmations */}
-      <div className="flex-1 space-y-3 overflow-y-auto px-4 py-3">
+      <div className="min-h-0 flex-1 space-y-3 overflow-x-hidden overflow-y-auto px-4 py-3">
         {lastError && (
           <div
             role="alert"
@@ -431,23 +650,33 @@ export function AssistantCloud({
         {/* Messages */}
         {messages.map((msg) => {
           const isUser = msg.role === 'user';
+          const assistantTone: AssistantBubbleTone = msg.isError
+            ? 'error'
+            : msg.isModeTransition
+              ? 'mode'
+              : 'default';
           return (
             <div
               key={msg.id}
-              className={`flex flex-col gap-1.5 ${isUser ? 'items-end' : 'items-start'}`}
+              className={`flex min-w-0 flex-col gap-1.5 ${isUser ? 'items-end' : 'items-start'}`}
             >
               <div
-                className={`max-w-[88%] rounded-xl px-3 py-2 text-xs leading-relaxed whitespace-pre-wrap ${
+                data-testid={isUser ? 'assistant-msg-user' : 'assistant-msg-nova'}
+                className={`min-w-0 break-words [overflow-wrap:anywhere] rounded-xl px-3.5 py-2.5 leading-relaxed ${
                   isUser
-                    ? 'bg-[#1F4E43] text-[#FAF7F0] dark:bg-[#2A6859]'
+                    ? 'max-w-[88%] whitespace-pre-wrap bg-[#1F4E43] text-[14.5px] font-medium text-[#FAF7F0] dark:bg-[#2A6859]'
                     : msg.isError
-                      ? 'border border-[#D9B6B1] bg-[#FBF2F0] text-[#7A2722] dark:border-[#5C2B28] dark:bg-[#2C1817] dark:text-[#F0C2BE]'
+                      ? 'max-w-[92%] border border-[#D9B6B1] bg-[#FBF2F0] text-[15px] font-semibold text-[#7A2722] dark:border-[#5C2B28] dark:bg-[#2C1817] dark:text-[#F0C2BE]'
                       : msg.isModeTransition
-                        ? 'border border-indigo-300 bg-indigo-50/90 text-indigo-950 dark:border-indigo-700/60 dark:bg-indigo-950/50 dark:text-indigo-100'
-                        : 'border border-[#DDD4C5] bg-[#FAF7F0] text-[#1E1B18] dark:border-[#3A342C] dark:bg-[#27231E] dark:text-[#EDE8DF]'
+                        ? 'max-w-[92%] border border-indigo-300 bg-indigo-50/90 text-[15px] font-semibold text-indigo-900 dark:border-indigo-700/60 dark:bg-indigo-950/50 dark:text-indigo-100'
+                        : 'max-w-[92%] border border-[#DDD4C5] bg-[#FAF7F0] text-[15px] font-semibold text-[#2A2520] dark:border-[#3A342C] dark:bg-[#27231E] dark:text-[#DFD8CC]'
                 }`}
               >
-                {msg.content}
+                {isUser ? (
+                  msg.content
+                ) : (
+                  <AssistantMessageContent content={msg.content} tone={assistantTone} />
+                )}
               </div>
 
               {/* Applied reversible tool badges */}
@@ -733,7 +962,7 @@ export function AssistantCloud({
       {/* 4. Bottom Zone: Free-text input connected to useAssistant & personaManager */}
       <form
         onSubmit={handleFormSubmit}
-        className="border-t border-[#DDD4C5] bg-[#F4EEE2]/70 px-3.5 py-2.5 dark:border-[#332D27] dark:bg-[#1B1815]"
+        className="shrink-0 border-t border-[#DDD4C5] bg-[#F4EEE2]/70 px-3.5 py-2.5 dark:border-[#332D27] dark:bg-[#1B1815]"
       >
         <div className="flex items-end gap-2">
           <textarea

@@ -150,7 +150,7 @@ export function UpdateModal({
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-5 right-5 z-50 w-full max-w-sm rounded-xl border border-[#B8CBBF] bg-[#F8F4EC] p-4 shadow-2xl dark:border-[#34594E] dark:bg-[#1D1A17]"
+          className="fixed bottom-5 left-5 z-50 w-full max-w-[min(24rem,calc(100vw-2.5rem))] rounded-xl border border-[#B8CBBF] bg-[#F8F4EC] p-4 shadow-2xl dark:border-[#34594E] dark:bg-[#1D1A17]"
         >
           <div className="flex items-start gap-3">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#EAF2EF] text-[#1F4E43] dark:bg-[#1A2F29] dark:text-[#6EC5AD]">
@@ -207,7 +207,7 @@ export function UpdateModal({
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-5 right-5 z-50 w-full max-w-sm rounded-xl border border-[#B5CEC3] bg-[#F3F8F5] p-4 shadow-2xl dark:border-[#2F584D] dark:bg-[#172622]"
+          className="fixed bottom-5 left-5 z-50 w-full max-w-[min(24rem,calc(100vw-2.5rem))] rounded-xl border border-[#B5CEC3] bg-[#F3F8F5] p-4 shadow-2xl dark:border-[#2F584D] dark:bg-[#172622]"
         >
           <div className="flex items-start justify-between gap-3">
             <div className="flex items-start gap-3">
@@ -256,7 +256,7 @@ export function UpdateModal({
       {showFeedbackToast && !showProgressWindow && !justUpdatedInfo && (
         <div
           role={updateState.stage === 'error' ? 'alert' : 'status'}
-          className={`fixed bottom-5 right-5 z-40 w-full max-w-sm rounded-xl border p-3.5 shadow-xl ${
+          className={`fixed bottom-5 left-5 z-40 w-full max-w-[min(24rem,calc(100vw-2.5rem))] rounded-xl border p-3.5 shadow-xl ${
             updateState.stage === 'error'
               ? 'border-[#D9B6B1] bg-[#FBF2F0] text-[#7A2722] dark:border-[#5C2B28] dark:bg-[#2C1817] dark:text-[#F0C2BE]'
               : 'border-[#CFC5B4] bg-[#F8F4EC] text-[#2E2924] dark:border-[#3E372F] dark:bg-[#211D19] dark:text-[#E5DFD3]'
