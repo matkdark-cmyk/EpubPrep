@@ -13,6 +13,7 @@ import type {
   AiAppliedToolAction,
   AiChatMessage,
   AiConnectionTestResult,
+  AiLibraryAccessPrompt,
   AiPendingConfirmation,
   AiPersonaMode,
   AiSettingsUpdateInput,
@@ -21,6 +22,8 @@ import type {
   BookNormalizationProposal,
   EpubBook,
   LibraryBookSummaryItem,
+  LocalLibraryAccessConfig,
+  LocalLibraryPermission,
   MascotPreferences,
   MascotPreferencesUpdateInput,
   MascotState,
@@ -55,14 +58,21 @@ function loadBrowserMascotPrefs(): MascotPreferences {
 
 const DEFAULT_AI_SETTINGS_VIEW: AiSettingsView = {
   provider: 'openai_compatible',
-  baseUrl: 'https://opencode.ai/zen/v1',
-  model: 'gpt-4o-mini',
+  baseUrl: 'https://opencode.ai/inference/go/openai/v1',
+  model: 'kimi-k3',
   hasApiKey: false,
   assistantName: 'Nova',
   hasWakeAssistantPhrase: false,
   returnLibraryPhrase: 'vuelve a la biblioteca',
   proactiveSuggestionsEnabled: true,
   encryptionBackend: 'local_aes',
+  updatedAt: '',
+};
+
+const DEFAULT_LOCAL_LIBRARY_ACCESS: LocalLibraryAccessConfig = {
+  libraryPath: '',
+  pathKind: null,
+  permission: 'unset',
   updatedAt: '',
 };
 
@@ -160,15 +170,19 @@ export function useAssistant({
   const [mode, setMode] = useState<AiPersonaMode>('librarian');
   const [messages, setMessages] = useState<AiChatMessage[]>([]);
   const [isThinking, setIsThinking] = useState(false);
+  const [toolProgressMessage, setToolProgressMessage] = useState<string | null>(null);
   const [lastError, setLastError] = useState<string | null>(null);
   const [isOpen, setIsOpen] = useState(false);
   const [mascotPrefs, setMascotPrefs] = useState<MascotPreferences>(loadBrowserMascotPrefs);
+  const [localLibraryAccess, setLocalLibraryAccess] = useState<LocalLibraryAccessConfig>(
+    DEFAULT_LOCAL_LIBRARY_ACCESS
+  );
   const [isExportSuccessActive, setIsExportSuccessActive] = useState(false);
   const [seenProactiveSignature, setSeenProactiveSignature] = useState('');
   const exportSuccessTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sessionIdRef = useRef<string>(createChatSessionUuid());
 
-  // Hydrate sanitized AI settings view, active persona mode & mascot prefs from Electron main on boot
+  // Hydrate sanitized AI settings view, active persona mode, mascot prefs & local library access from Electron main
   useEffect(() => {
     if (!window.epubPrep) return;
     let active = true;
@@ -176,18 +190,27 @@ export function useAssistant({
       window.epubPrep.getAiSettings(),
       window.epubPrep.getAiPersonaState(),
       window.epubPrep.getMascotPreferences(),
+      window.epubPrep.getLocalLibraryAccess(),
     ])
-      .then(([loadedSettings, personaState, loadedMascotPrefs]) => {
+      .then(([loadedSettings, personaState, loadedMascotPrefs, loadedLibraryAccess]) => {
         if (!active) return;
         setAiSettings(loadedSettings);
         setMode(personaState.mode);
         setMascotPrefs(loadedMascotPrefs);
+        setLocalLibraryAccess(loadedLibraryAccess);
       })
       .catch(() => {
         // Ignore boot hydration failures gracefully
       });
+
+    const unsubscribeProgress = window.epubPrep.onAiToolProgress((event) => {
+      if (!active) return;
+      setToolProgressMessage(event.active && event.message ? event.message : null);
+    });
+
     return () => {
       active = false;
+      unsubscribeProgress();
     };
   }, []);
 
@@ -381,20 +404,26 @@ export function useAssistant({
   );
 
   const sendMessage = useCallback(
-    async (rawText: string) => {
+    async (
+      rawText: string,
+      options?: { oneTimeLibraryApproval?: boolean; silentUserBubble?: boolean }
+    ) => {
       const text = rawText.trim();
       if (!text || isThinking) return;
 
-      const userMsg: AiChatMessage = {
-        id: makeMessageId('user'),
-        role: 'user',
-        content: text,
-        mode,
-        timestamp: new Date().toISOString(),
-      };
+      if (!options?.silentUserBubble) {
+        const userMsg: AiChatMessage = {
+          id: makeMessageId('user'),
+          role: 'user',
+          content: text,
+          mode,
+          timestamp: new Date().toISOString(),
+        };
+        setMessages((prev) => [...prev, userMsg]);
+      }
 
-      setMessages((prev) => [...prev, userMsg]);
       setIsThinking(true);
+      setToolProgressMessage(null);
       setLastError(null);
 
       try {
@@ -403,7 +432,7 @@ export function useAssistant({
             id: makeMessageId('assistant'),
             role: 'assistant',
             content:
-              'El asistente IA multiproveedor y el cifrado seguro de credenciales se ejecutan desde el proceso principal de Electron en escritorio. En modo vista previa web puedes seguir usando el Auto-Optimizador local.',
+              'El asistente IA multiproveedor, la consulta a fuentes externas y el escaneo local con permiso se ejecutan desde el proceso principal de Electron en escritorio. En modo vista previa web puedes seguir usando el Auto-Optimizador local.',
             mode,
             timestamp: new Date().toISOString(),
           };
@@ -419,6 +448,7 @@ export function useAssistant({
         const response = await window.epubPrep.sendAiChatMessage({
           message: text,
           sessionId: sessionIdRef.current,
+          oneTimeLibraryApproval: options?.oneTimeLibraryApproval === true,
           books,
           draftsById,
           proposalsById,
@@ -443,6 +473,11 @@ export function useAssistant({
           timestamp: new Date().toISOString(),
           actions: response.actions.length > 0 ? response.actions : undefined,
           pendingConfirmation: response.pendingConfirmation,
+          catalogResults:
+            response.catalogResults && response.catalogResults.length > 0
+              ? response.catalogResults
+              : undefined,
+          libraryAccessPrompt: response.libraryAccessPrompt,
           isModeTransition: response.modeChanged,
           isError: response.isError,
         };
@@ -467,6 +502,7 @@ export function useAssistant({
         ]);
       } finally {
         setIsThinking(false);
+        setToolProgressMessage(null);
       }
     },
     [
@@ -653,10 +689,148 @@ export function useAssistant({
     [mascotPrefs]
   );
 
+  const saveLocalLibraryAccess = useCallback(
+    async (partial: {
+      libraryPath?: string;
+      permission?: LocalLibraryPermission;
+    }): Promise<LocalLibraryAccessConfig> => {
+      if (window.epubPrep) {
+        const updated = await window.epubPrep.saveLocalLibraryAccess(partial);
+        setLocalLibraryAccess(updated);
+        return updated;
+      }
+      let next = localLibraryAccess;
+      setLocalLibraryAccess((prev) => {
+        const libraryPath =
+          typeof partial.libraryPath === 'string' ? partial.libraryPath.trim() : prev.libraryPath;
+        next = {
+          libraryPath,
+          pathKind: libraryPath
+            ? /\.(db|sqlite|sqlite3)$/i.test(libraryPath)
+              ? 'sqlite'
+              : 'directory'
+            : null,
+          permission: partial.permission ?? prev.permission,
+          updatedAt: new Date().toISOString(),
+        };
+        return next;
+      });
+      return next;
+    },
+    [localLibraryAccess]
+  );
+
+  const pickLocalLibraryTarget = useCallback(
+    async (pickerMode: 'directory' | 'sqlite' = 'directory'): Promise<LocalLibraryAccessConfig | null> => {
+      if (!window.epubPrep) return null;
+      const updated = await window.epubPrep.pickLocalLibraryTarget(pickerMode);
+      if (updated) {
+        setLocalLibraryAccess(updated);
+        // Reflect newly selected path immediately inside any pending conversational permission card
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.libraryAccessPrompt && m.libraryAccessPrompt.status === 'pending'
+              ? {
+                  ...m,
+                  libraryAccessPrompt: {
+                    ...m.libraryAccessPrompt,
+                    kind: 'needs_permission',
+                    currentPath: updated.libraryPath,
+                    pathKind: updated.pathKind,
+                    permission: updated.permission,
+                  },
+                }
+              : m
+          )
+        );
+      }
+      return updated;
+    },
+    []
+  );
+
+  const revokeLocalLibraryAccess = useCallback(async (): Promise<LocalLibraryAccessConfig> => {
+    if (window.epubPrep) {
+      const cleared = await window.epubPrep.revokeLocalLibraryAccess();
+      setLocalLibraryAccess(cleared);
+      return cleared;
+    }
+    setLocalLibraryAccess(DEFAULT_LOCAL_LIBRARY_ACCESS);
+    return DEFAULT_LOCAL_LIBRARY_ACCESS;
+  }, []);
+
+  const resolveLibraryAccessPrompt = useCallback(
+    async (
+      messageId: string,
+      prompt: AiLibraryAccessPrompt,
+      decision: 'granted_always' | 'granted_once' | 'declined'
+    ) => {
+      if (prompt.status !== 'pending') return;
+
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === messageId && m.libraryAccessPrompt
+            ? {
+                ...m,
+                libraryAccessPrompt: {
+                  ...m.libraryAccessPrompt,
+                  status: decision,
+                },
+              }
+            : m
+        )
+      );
+
+      if (decision === 'declined') {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: makeMessageId('assistant'),
+            role: 'assistant',
+            content:
+              'Entendido, no leeré tu biblioteca local. Arriba tienes el listado completo consultado desde las fuentes online activas.',
+            mode: 'librarian',
+            timestamp: new Date().toISOString(),
+          },
+        ]);
+        return;
+      }
+
+      if (decision === 'granted_always') {
+        await saveLocalLibraryAccess({ permission: 'granted_always' });
+        await sendMessage(prompt.originalUserMessage, { silentUserBubble: true });
+        return;
+      }
+
+      // 'granted_once': keep stored policy as 'ask_every_time' and run a single validated scan
+      await saveLocalLibraryAccess({ permission: 'ask_every_time' });
+      await sendMessage(prompt.originalUserMessage, {
+        oneTimeLibraryApproval: true,
+        silentUserBubble: true,
+      });
+    },
+    [saveLocalLibraryAccess, sendMessage]
+  );
+
+  const openExternalHttpsUrl = useCallback(async (rawUrl: string) => {
+    const trimmed = rawUrl.trim();
+    if (!trimmed.toLowerCase().startsWith('https://')) {
+      setLastError('Solo se permiten enlaces externos seguros con protocolo https://.');
+      return;
+    }
+    if (window.epubPrep) {
+      const res = await window.epubPrep.openExternalHttpsUrl(trimmed);
+      if (!res.ok && res.error) {
+        setLastError(res.error);
+      }
+    }
+  }, []);
+
   const resetChat = useCallback(async () => {
     sessionIdRef.current = createChatSessionUuid();
     setMessages([]);
     setLastError(null);
+    setToolProgressMessage(null);
     if (window.epubPrep) {
       const res = await window.epubPrep.resetAiChatSession();
       setMode(res.mode);
@@ -671,6 +845,7 @@ export function useAssistant({
     mode,
     messages,
     isThinking,
+    toolProgressMessage,
     lastError,
     dismissError,
     isOpen,
@@ -679,10 +854,16 @@ export function useAssistant({
     hasUnreadProactiveSuggestions,
     mascotPrefs,
     mascotState,
+    localLibraryAccess,
     triggerExportSuccess,
     saveMascotPrefs,
     pickMascotOverride,
     resetMascotOverrides,
+    saveLocalLibraryAccess,
+    pickLocalLibraryTarget,
+    revokeLocalLibraryAccess,
+    resolveLibraryAccessPrompt,
+    openExternalHttpsUrl,
     saveAiSettings,
     testConnection,
     sendMessage,

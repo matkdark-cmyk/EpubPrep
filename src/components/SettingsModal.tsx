@@ -3,6 +3,7 @@ import {
   AlertCircle,
   Bot,
   CheckCircle2,
+  Database,
   FolderOpen,
   KeyRound,
   Loader2,
@@ -10,6 +11,7 @@ import {
   Plus,
   RotateCcw,
   Save,
+  ShieldCheck,
   Sparkles,
   Trash2,
   Upload,
@@ -30,6 +32,8 @@ import type {
   AppSettings,
   CanonicalAlias,
   DirectoryAccessResult,
+  LocalLibraryAccessConfig,
+  LocalLibraryPermission,
   MascotBackgroundMode,
   MascotPreferences,
   MascotPreferencesUpdateInput,
@@ -51,6 +55,7 @@ interface SettingsModalProps {
   searchSources: SearchSourceConfig[];
   aiSettings: AiSettingsView;
   mascotPrefs: MascotPreferences;
+  localLibraryAccess?: LocalLibraryAccessConfig;
   initialTab?: SettingsModalTab;
   onSaveSettings: (partial: Partial<AppSettings>) => Promise<AppSettings>;
   onUpsertAuthorAlias: (variant: string, canonical: string) => Promise<void>;
@@ -64,6 +69,14 @@ interface SettingsModalProps {
   onSaveMascotPrefs: (partial: MascotPreferencesUpdateInput) => Promise<MascotPreferences>;
   onPickMascotOverride: (state: MascotState) => Promise<MascotPreferences | null>;
   onResetMascotOverrides: (state?: MascotState) => Promise<MascotPreferences>;
+  onSaveLocalLibraryAccess?: (partial: {
+    libraryPath?: string;
+    permission?: LocalLibraryPermission;
+  }) => Promise<LocalLibraryAccessConfig>;
+  onPickLocalLibraryTarget?: (
+    mode?: 'directory' | 'sqlite'
+  ) => Promise<LocalLibraryAccessConfig | null>;
+  onRevokeLocalLibraryAccess?: () => Promise<LocalLibraryAccessConfig>;
   onClose: () => void;
 }
 
@@ -106,6 +119,7 @@ export function SettingsModal({
   searchSources,
   aiSettings,
   mascotPrefs,
+  localLibraryAccess,
   initialTab = 'paths',
   onSaveSettings,
   onUpsertAuthorAlias,
@@ -119,6 +133,9 @@ export function SettingsModal({
   onSaveMascotPrefs,
   onPickMascotOverride,
   onResetMascotOverrides,
+  onSaveLocalLibraryAccess,
+  onPickLocalLibraryTarget,
+  onRevokeLocalLibraryAccess,
   onClose,
 }: SettingsModalProps) {
   const [activeTab, setActiveTab] = useState<SettingsModalTab>(initialTab);
@@ -635,6 +652,110 @@ export function SettingsModal({
                   )}
                 </div>
               </div>
+
+              {/* Prompt 6: Local-only Read-Only Library Access for Assistant */}
+              {localLibraryAccess && (
+                <div className="space-y-3 rounded-xl border border-[#C6D8D2] bg-[#F2F7F5]/80 p-4 dark:border-[#2C4F45] dark:bg-[#172622]">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex items-start gap-2">
+                      <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[#1F4E43] dark:text-[#6EC5AD]" />
+                      <div>
+                        <p className="text-xs font-semibold text-[#183E35] dark:text-[#86D5BE]">
+                          Biblioteca local / índice SQLite (.db) para el Asistente (solo lectura)
+                        </p>
+                        <p className="mt-0.5 text-[11px] text-[#45625A] dark:text-[#9BBAB0]">
+                          Se guarda únicamente en tu equipo (userData). El asistente nunca modifica, mueve ni elimina archivos.
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="rounded-lg border border-[#D4E3DD] bg-[#FAFDFB] px-3 py-2 font-mono text-xs text-[#2B433D] dark:border-[#264139] dark:bg-[#121D1A] dark:text-[#B9D6CE]">
+                    {localLibraryAccess.libraryPath ? (
+                      <span className="break-all">
+                        [{localLibraryAccess.pathKind === 'sqlite' ? 'SQLite .db' : 'Carpeta'}]{' '}
+                        {localLibraryAccess.libraryPath}
+                      </span>
+                    ) : (
+                      <span className="italic text-[#677D76] dark:text-[#7E9890]">
+                        Ninguno configurado
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {onPickLocalLibraryTarget && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => void onPickLocalLibraryTarget('directory')}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-[#B3CCC3] bg-white px-3 py-1.5 text-xs font-medium text-[#1F4E43] hover:bg-[#EAF2EF] dark:border-[#32594E] dark:bg-[#1D302A] dark:text-[#7FD1BA] dark:hover:bg-[#253D36]"
+                        >
+                          <FolderOpen className="h-3.5 w-3.5" />
+                          {localLibraryAccess.libraryPath ? 'Cambiar ruta' : 'Elegir carpeta'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void onPickLocalLibraryTarget('sqlite')}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-[#B3CCC3] bg-white px-3 py-1.5 text-xs font-medium text-[#1F4E43] hover:bg-[#EAF2EF] dark:border-[#32594E] dark:bg-[#1D302A] dark:text-[#7FD1BA] dark:hover:bg-[#253D36]"
+                        >
+                          <Database className="h-3.5 w-3.5" />
+                          Elegir índice (.db)
+                        </button>
+                      </>
+                    )}
+
+                    {onRevokeLocalLibraryAccess &&
+                      (localLibraryAccess.libraryPath || localLibraryAccess.permission !== 'unset') && (
+                        <button
+                          type="button"
+                          onClick={() => void onRevokeLocalLibraryAccess()}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-[#DFBCB7] bg-[#FBF2F0] px-3 py-1.5 text-xs font-medium text-[#842C26] hover:bg-[#F5E2DE] dark:border-[#5C2B28] dark:bg-[#2C1817] dark:text-[#F0C2BE]"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          Revocar permiso y olvidar directorio
+                        </button>
+                      )}
+                  </div>
+
+                  {onSaveLocalLibraryAccess && (
+                    <div className="space-y-1.5 pt-1">
+                      <span className="block text-[11px] font-semibold text-[#183E35] dark:text-[#86D5BE]">
+                        Política de permiso de solo lectura
+                      </span>
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void onSaveLocalLibraryAccess({ permission: 'ask_every_time' })
+                          }
+                          className={`rounded-lg border px-3 py-2 text-left text-xs transition-colors ${
+                            localLibraryAccess.permission !== 'granted_always'
+                              ? 'border-[#1F4E43] bg-[#EAF2EF] font-semibold text-[#1F4E43] dark:border-[#5AB39C] dark:bg-[#1B332C] dark:text-[#86D5BE]'
+                              : 'border-[#D4E3DD] bg-white/80 text-[#45625A] hover:bg-[#EAF2EF]/60 dark:border-[#264139] dark:bg-[#14211E] dark:text-[#9BBAB0]'
+                          }`}
+                        >
+                          Preguntar cada vez
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!localLibraryAccess.libraryPath}
+                          onClick={() =>
+                            void onSaveLocalLibraryAccess({ permission: 'granted_always' })
+                          }
+                          className={`rounded-lg border px-3 py-2 text-left text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                            localLibraryAccess.permission === 'granted_always'
+                              ? 'border-[#1F4E43] bg-[#EAF2EF] font-semibold text-[#1F4E43] dark:border-[#5AB39C] dark:bg-[#1B332C] dark:text-[#86D5BE]'
+                              : 'border-[#D4E3DD] bg-white/80 text-[#45625A] hover:bg-[#EAF2EF]/60 dark:border-[#264139] dark:bg-[#14211E] dark:text-[#9BBAB0]'
+                          }`}
+                        >
+                          Permitir siempre (solo lectura)
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Transfer Mode */}
               <div className="space-y-2">

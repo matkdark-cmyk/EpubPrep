@@ -503,7 +503,80 @@ export type AiToolName =
   | 'update_books_metadata'
   | 'select_best_covers'
   | 'discard_duplicates'
-  | 'prepare_nas_export';
+  | 'prepare_nas_export'
+  | 'search_catalog_sources'
+  | 'scan_local_library';
+
+export type LocalLibraryPermission = 'unset' | 'ask_every_time' | 'granted_always' | 'denied';
+export type LocalLibraryPathKind = 'directory' | 'sqlite' | null;
+
+export interface LocalLibraryAccessConfig {
+  libraryPath: string;
+  pathKind: LocalLibraryPathKind;
+  permission: LocalLibraryPermission;
+  updatedAt: string;
+}
+
+export interface CatalogSourceItem {
+  title: string;
+  author: string;
+  series: string | null;
+  seriesIndex: string | null;
+  publishYear: number | null;
+  coverResolution: string | null;
+  source: string;
+  referenceUrl: string | null;
+  ownedInLibrary?: boolean;
+  matchedLocalEntry?: string | null;
+}
+
+export interface SearchCatalogSourcesResult {
+  query: string;
+  type: 'series' | 'author' | 'title';
+  sourcesConsulted: string[];
+  skippedDisabledSources: string[];
+  timedOutSources: string[];
+  items: CatalogSourceItem[];
+}
+
+export interface LocalLibraryMatchItem {
+  title: string;
+  author?: string;
+  series?: string | null;
+  seriesIndex?: string | null;
+  sourceKind: 'epub' | 'folder' | 'sqlite';
+  label: string;
+}
+
+export interface ScanLocalLibraryResult {
+  status: 'ok' | 'needs_directory' | 'needs_permission' | 'unavailable';
+  available: boolean;
+  permission: LocalLibraryPermission;
+  pathConfigured: boolean;
+  pathKind: LocalLibraryPathKind;
+  query: string;
+  author?: string;
+  matches: LocalLibraryMatchItem[];
+  totalScanned?: number;
+  note?: string;
+}
+
+export interface AiLibraryAccessPrompt {
+  id: string;
+  kind: 'needs_directory' | 'needs_permission';
+  query: string;
+  author?: string;
+  originalUserMessage: string;
+  currentPath: string;
+  pathKind: LocalLibraryPathKind;
+  permission: LocalLibraryPermission;
+  status: 'pending' | 'granted_always' | 'granted_once' | 'declined';
+}
+
+export interface AiToolProgressEvent {
+  active: boolean;
+  message: string;
+}
 
 export interface LibraryBookSummaryItem {
   bookId: string;
@@ -565,6 +638,8 @@ export interface AiChatMessage {
   timestamp: string;
   actions?: AiAppliedToolAction[];
   pendingConfirmation?: AiPendingConfirmation;
+  catalogResults?: CatalogSourceItem[];
+  libraryAccessPrompt?: AiLibraryAccessPrompt;
   isModeTransition?: boolean;
   isError?: boolean;
 }
@@ -572,6 +647,7 @@ export interface AiChatMessage {
 export interface AiChatRequest {
   message: string;
   sessionId?: string;
+  oneTimeLibraryApproval?: boolean;
   books: EpubBook[];
   draftsById: Record<string, BookDraft>;
   proposalsById: Record<string, BookNormalizationProposal>;
@@ -586,6 +662,8 @@ export interface AiChatResponse {
   modeChanged: boolean;
   actions: AiAppliedToolAction[];
   pendingConfirmation?: AiPendingConfirmation;
+  catalogResults?: CatalogSourceItem[];
+  libraryAccessPrompt?: AiLibraryAccessPrompt;
   isError?: boolean;
 }
 
@@ -685,6 +763,15 @@ export interface EpubPrepApi {
   saveMascotPreferences: (partial: MascotPreferencesUpdateInput) => Promise<MascotPreferences>;
   pickMascotOverrideAsset: (state: MascotState) => Promise<MascotPreferences | null>;
   resetMascotOverrides: (state?: MascotState) => Promise<MascotPreferences>;
+  getLocalLibraryAccess: () => Promise<LocalLibraryAccessConfig>;
+  saveLocalLibraryAccess: (partial: {
+    libraryPath?: string;
+    permission?: LocalLibraryPermission;
+  }) => Promise<LocalLibraryAccessConfig>;
+  pickLocalLibraryTarget: (mode?: 'directory' | 'sqlite') => Promise<LocalLibraryAccessConfig | null>;
+  revokeLocalLibraryAccess: () => Promise<LocalLibraryAccessConfig>;
+  openExternalHttpsUrl: (url: string) => Promise<{ ok: boolean; error?: string }>;
+  onAiToolProgress: (listener: (event: AiToolProgressEvent) => void) => () => void;
 }
 
 declare global {

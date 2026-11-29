@@ -2352,6 +2352,7 @@ export default function App() {
           searchSources={searchSources}
           aiSettings={assistant.aiSettings}
           mascotPrefs={assistant.mascotPrefs}
+          localLibraryAccess={assistant.localLibraryAccess}
           initialTab={settingsInitialTab}
           onSaveSettings={handleSaveSettings}
           onUpsertAuthorAlias={handleUpsertAuthorAlias}
@@ -2365,11 +2366,14 @@ export default function App() {
           onSaveMascotPrefs={assistant.saveMascotPrefs}
           onPickMascotOverride={assistant.pickMascotOverride}
           onResetMascotOverrides={assistant.resetMascotOverrides}
+          onSaveLocalLibraryAccess={assistant.saveLocalLibraryAccess}
+          onPickLocalLibraryTarget={assistant.pickLocalLibraryTarget}
+          onRevokeLocalLibraryAccess={assistant.revokeLocalLibraryAccess}
           onClose={() => setIsSettingsOpen(false)}
         />
       )}
 
-      {/* Prompt 5: Floating Context Cloud & Animated Worm Mascot */}
+      {/* Prompt 5 & 6: Floating Context Cloud & Animated Worm Mascot */}
       <AssistantCloud
         isOpen={assistant.isOpen}
         mode={assistant.mode}
@@ -2380,12 +2384,19 @@ export default function App() {
         isConfigured={assistant.isConfigured}
         messages={assistant.messages}
         isThinking={assistant.isThinking}
+        toolProgressMessage={assistant.toolProgressMessage}
         lastError={assistant.lastError}
         proactiveSuggestions={assistant.proactiveSuggestions}
+        localLibraryAccess={assistant.localLibraryAccess}
         onSendMessage={(msg) => void assistant.sendMessage(msg)}
         onRunAutoOptimize={() => void handleAutoOptimize('all')}
         onConfirmAction={assistant.confirmPendingAction}
         onCancelAction={assistant.cancelPendingAction}
+        onPickLocalLibraryTarget={assistant.pickLocalLibraryTarget}
+        onResolveLibraryAccessPrompt={(messageId, prompt, decision) =>
+          void assistant.resolveLibraryAccessPrompt(messageId, prompt, decision)
+        }
+        onOpenHttpsUrl={(url) => void assistant.openExternalHttpsUrl(url)}
         onDismissError={assistant.dismissError}
         onResetChat={() => void assistant.resetChat()}
         onOpenAiSettings={() => {

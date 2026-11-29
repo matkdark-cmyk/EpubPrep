@@ -2,13 +2,18 @@ import { randomUUID } from 'node:crypto';
 import type {
   AiChatRequest,
   AiChatResponse,
+  AiLibraryAccessPrompt,
   AiPersonaMode,
+  CatalogSourceItem,
+  LocalLibraryAccessConfig,
+  SearchSourceConfig,
 } from '../../src/types/epub.ts';
 import {
   buildLightweightLibraryContext,
   executeLibraryToolCalls,
   LIBRARY_TOOL_DEFINITIONS,
 } from './libraryTools.ts';
+import type { LocalLibraryAccessStore } from './localLibraryStore.ts';
 import { PersonaManager } from './personaManager.ts';
 import {
   completeWithAiProvider,
@@ -23,13 +28,16 @@ const MAX_HISTORY_MESSAGES = 16;
 
 /**
  * Decoupled session orchestrator combining PersonaManager, Multi-Provider AI Adapter,
- * and Library Tools. Designed to live exclusively in Electron's main process and be
- * easily reusable or connectable to an external home assistant in the future.
+ * and Library Tools (including read-only catalog search & permission-gated local library scan).
+ * Lives exclusively in Electron's main process.
  */
 export class AiChatService {
   private readonly secretStore: AiSecretStore;
   private readonly persona: PersonaManager;
   private readonly adapterOptions: ProviderAdapterOptions;
+  private readonly getSearchSources?: () => SearchSourceConfig[];
+  private readonly localLibraryStore?: LocalLibraryAccessStore;
+  private readonly providerTimeoutMs?: number;
   private history: UnifiedChatMessage[] = [];
   private sessionId: string = randomUUID();
 
@@ -37,10 +45,16 @@ export class AiChatService {
     secretStore: AiSecretStore;
     persona?: PersonaManager;
     adapterOptions?: ProviderAdapterOptions;
+    getSearchSources?: () => SearchSourceConfig[];
+    localLibraryStore?: LocalLibraryAccessStore;
+    providerTimeoutMs?: number;
   }) {
     this.secretStore = options.secretStore;
     this.persona = options.persona ?? new PersonaManager();
     this.adapterOptions = options.adapterOptions ?? {};
+    this.getSearchSources = options.getSearchSources;
+    this.localLibraryStore = options.localLibraryStore;
+    this.providerTimeoutMs = options.providerTimeoutMs;
   }
 
   public getPersonaState(): { mode: AiPersonaMode; assistantName: string } {
@@ -58,7 +72,10 @@ export class AiChatService {
     return { mode };
   }
 
-  public async handleChatMessage(request: AiChatRequest): Promise<AiChatResponse> {
+  public async handleChatMessage(
+    request: AiChatRequest,
+    callbacks?: { onToolProgress?: (message: string) => void }
+  ): Promise<AiChatResponse> {
     const trimmed = request.message.trim();
     const config = this.secretStore.getDecryptedConfig();
 
@@ -80,7 +97,6 @@ export class AiChatService {
     });
 
     if (evaluation.modeChanged) {
-      // Clear previous persona thread so the new mode starts cleanly
       this.history = [];
       return {
         reply: evaluation.transitionReply ?? '',
@@ -144,9 +160,19 @@ export class AiChatService {
 
       let actions: AiChatResponse['actions'] = [];
       let pendingConfirmation: AiChatResponse['pendingConfirmation'];
+      let catalogResults: CatalogSourceItem[] | undefined;
+      let libraryAccessPrompt: AiLibraryAccessPrompt | undefined;
       let finalReply = completion.text;
 
       if (activeMode === 'librarian' && completion.toolCalls.length > 0) {
+        const localLibraryConfig: LocalLibraryAccessConfig =
+          this.localLibraryStore?.getConfig() ?? {
+            libraryPath: '',
+            pathKind: null,
+            permission: 'unset',
+            updatedAt: '',
+          };
+
         const execResult = await executeLibraryToolCalls(completion.toolCalls, {
           books: request.books,
           draftsById: request.draftsById,
@@ -154,16 +180,85 @@ export class AiChatService {
           defaultDestinationPath: request.defaultDestinationPath,
           aiConfig: config,
           adapterOptions: this.adapterOptions,
+          searchSources: this.getSearchSources?.(),
+          localLibraryConfig,
+          userValidatedOneTimeApproval: request.oneTimeLibraryApproval === true,
+          providerTimeoutMs: this.providerTimeoutMs,
+          onToolProgress: callbacks?.onToolProgress,
         });
 
         actions = execResult.actions;
         pendingConfirmation = execResult.pendingConfirmation;
+        catalogResults = execResult.crossReferencedCatalog;
+
+        if (
+          execResult.localScanResult &&
+          (execResult.localScanResult.status === 'needs_directory' ||
+            execResult.localScanResult.status === 'needs_permission')
+        ) {
+          libraryAccessPrompt = {
+            id: `lib_perm_${Date.now()}`,
+            kind: execResult.localScanResult.status,
+            query: execResult.localScanResult.query || trimmed,
+            author: execResult.localScanResult.author,
+            originalUserMessage: trimmed,
+            currentPath: localLibraryConfig.libraryPath,
+            pathKind: localLibraryConfig.pathKind,
+            permission: localLibraryConfig.permission,
+            status: 'pending',
+          };
+        }
+
+        // If read-only research tools ran, feed lightweight JSON back to the LLM for natural synthesis
+        if (execResult.readOnlyToolReports.length > 0) {
+          callbacks?.onToolProgress?.('Preparando resumen de resultados…');
+          try {
+            const toolPayloadSummary = JSON.stringify({
+              readOnlyToolReports: execResult.readOnlyToolReports,
+              crossReferencedCatalog: catalogResults ?? [],
+            });
+            const synthesis = await completeWithAiProvider(
+              config,
+              {
+                systemPrompt,
+                messages: [
+                  ...nextMessages,
+                  {
+                    role: 'assistant',
+                    content:
+                      completion.text ||
+                      'He consultado las herramientas de catálogo y biblioteca en solo lectura.',
+                  },
+                  {
+                    role: 'user',
+                    content: `Resultados JSON de las herramientas ejecutadas (redacta una respuesta breve, clara y útil en español para el usuario sin pegar JSON crudo; si falta directorio o permiso, invítalo amablemente a usar los botones de la tarjeta):\n${toolPayloadSummary}`,
+                  },
+                ],
+                sessionId: effectiveSessionId,
+              },
+              this.adapterOptions
+            );
+            if (synthesis.text.trim()) {
+              finalReply = synthesis.text.trim();
+            }
+          } catch {
+            // Fall back cleanly to deterministic Spanish summary below
+          }
+        }
 
         if (!finalReply) {
-          finalReply =
-            execResult.summaries.join('\n') ||
-            'Listo, he procesado tu solicitud en la mesa de edición.';
-        } else if (execResult.summaries.length > 0) {
+          if (libraryAccessPrompt?.kind === 'needs_directory') {
+            finalReply =
+              'Consulté las fuentes activas de la app. Para cruzar automáticamente qué libros ya tienes, indícame dónde está tu carpeta de biblioteca o índice SQLite (.db) y si deseas concederme permiso de solo lectura.';
+          } else if (libraryAccessPrompt?.kind === 'needs_permission') {
+            finalReply =
+              'Consulté las fuentes activas de la app. Antes de revisar tu biblioteca local en modo solo lectura, necesito tu autorización desde la tarjeta de abajo.';
+          } else {
+            finalReply =
+              execResult.summaries.join('\n') ||
+              'Listo, he procesado tu solicitud en la mesa de edición.';
+          }
+        } else if (execResult.summaries.length > 0 && execResult.readOnlyToolReports.length === 0) {
           const summaryBlock = execResult.summaries.join(' ');
           if (!finalReply.toLowerCase().includes(summaryBlock.toLowerCase().slice(0, 24))) {
             finalReply = `${finalReply}\n\n${summaryBlock}`;
@@ -187,6 +282,8 @@ export class AiChatService {
         modeChanged: false,
         actions,
         pendingConfirmation,
+        catalogResults,
+        libraryAccessPrompt,
       };
     } catch (error) {
       const msg =

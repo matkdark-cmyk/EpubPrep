@@ -4,6 +4,9 @@ import {
   BookOpen,
   Check,
   CheckCircle2,
+  Database,
+  ExternalLink,
+  FolderOpen,
   Loader2,
   Maximize2,
   Minimize2,
@@ -12,6 +15,7 @@ import {
   Send,
   Settings,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   User,
   Wand2,
@@ -20,9 +24,11 @@ import {
 import { MASCOT_SIZE_PX } from '../lib/mascotState.ts';
 import type {
   AiChatMessage,
+  AiLibraryAccessPrompt,
   AiPendingConfirmation,
   AiPersonaMode,
   AiSettingsView,
+  LocalLibraryAccessConfig,
   MascotSize,
   MascotState,
   ProactiveSuggestion,
@@ -38,12 +44,23 @@ export interface AssistantCloudProps {
   isConfigured: boolean;
   messages: AiChatMessage[];
   isThinking: boolean;
+  toolProgressMessage?: string | null;
   lastError: string | null;
   proactiveSuggestions: ProactiveSuggestion[];
+  localLibraryAccess?: LocalLibraryAccessConfig;
   onSendMessage: (message: string) => void;
   onRunAutoOptimize: () => void;
   onConfirmAction: (messageId: string, confirmation: AiPendingConfirmation) => void;
   onCancelAction: (messageId: string) => void;
+  onPickLocalLibraryTarget?: (
+    mode?: 'directory' | 'sqlite'
+  ) => Promise<LocalLibraryAccessConfig | null> | void;
+  onResolveLibraryAccessPrompt?: (
+    messageId: string,
+    prompt: AiLibraryAccessPrompt,
+    decision: 'granted_always' | 'granted_once' | 'declined'
+  ) => void;
+  onOpenHttpsUrl?: (url: string) => void;
   onDismissError: () => void;
   onResetChat: () => void;
   onOpenAiSettings: () => void;
@@ -92,12 +109,17 @@ export function AssistantCloud({
   isConfigured,
   messages,
   isThinking,
+  toolProgressMessage,
   lastError,
   proactiveSuggestions,
+  localLibraryAccess,
   onSendMessage,
   onRunAutoOptimize,
   onConfirmAction,
   onCancelAction,
+  onPickLocalLibraryTarget,
+  onResolveLibraryAccessPrompt,
+  onOpenHttpsUrl,
   onDismissError,
   onResetChat,
   onOpenAiSettings,
@@ -496,14 +518,212 @@ export function AssistantCloud({
                   </div>
                 </div>
               )}
+              {/* Prompt 6: Structured numbered catalog & missing-books list with En tu biblioteca vs Faltante badges */}
+              {msg.catalogResults && msg.catalogResults.length > 0 && (
+                <div
+                  className="w-full rounded-xl border border-[#D4CBB9] bg-[#FAF7F0] p-3 text-xs dark:border-[#3A342C] dark:bg-[#231F1B]"
+                  data-testid="catalog-results-list"
+                >
+                  <p className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-[#5C5347] dark:text-[#AFA596]">
+                    Catálogo consultado ({msg.catalogResults.length})
+                  </p>
+                  <ol className="space-y-2">
+                    {msg.catalogResults.map((item, idx) => {
+                      const isSafeHttps =
+                        typeof item.referenceUrl === 'string' &&
+                        item.referenceUrl.toLowerCase().startsWith('https://');
+                      return (
+                        <li
+                          key={`${msg.id}-cat-${idx}`}
+                          className="rounded-lg border border-[#E2DACB] bg-[#FFFDF8] px-2.5 py-2 dark:border-[#342E27] dark:bg-[#1B1815]"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0 flex-1">
+                              <p className="font-semibold text-[#1E1B18] dark:text-[#F0EBE1]">
+                                <span className="mr-1.5 font-mono text-[11px] text-[#7A6F60] dark:text-[#9E9486]">
+                                  {item.seriesIndex ? `#${item.seriesIndex}` : `${idx + 1}.`}
+                                </span>
+                                {item.title}
+                              </p>
+                              <p className="mt-0.5 text-[11px] text-[#6B6155] dark:text-[#A39A8C]">
+                                {[
+                                  item.author || null,
+                                  item.publishYear ? String(item.publishYear) : null,
+                                  item.coverResolution ? `Portada ${item.coverResolution}` : null,
+                                  item.source,
+                                ]
+                                  .filter(Boolean)
+                                  .join(' · ')}
+                              </p>
+                              {item.matchedLocalEntry && (
+                                <p className="mt-0.5 truncate text-[10px] text-[#1F4E43] dark:text-[#6EC5AD]">
+                                  Coincidencia local: {item.matchedLocalEntry}
+                                </p>
+                              )}
+                            </div>
+
+                            {typeof item.ownedInLibrary === 'boolean' && (
+                              <span
+                                className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                                  item.ownedInLibrary
+                                    ? 'border-[#B6D5C9] bg-[#EAF4F0] text-[#1C4D41] dark:border-[#2C5549] dark:bg-[#162924] dark:text-[#7FD1BA]'
+                                    : 'border-[#E6C596] bg-[#FDF5E6] text-[#8E5310] dark:border-[#6B481B] dark:bg-[#2B1F11] dark:text-[#F0C178]'
+                                }`}
+                              >
+                                {item.ownedInLibrary ? 'En tu biblioteca' : 'Faltante'}
+                              </span>
+                            )}
+                          </div>
+
+                          {isSafeHttps && item.referenceUrl && onOpenHttpsUrl && (
+                            <div className="mt-1.5">
+                              <button
+                                type="button"
+                                data-testid="catalog-result-link"
+                                onClick={() => onOpenHttpsUrl(item.referenceUrl!)}
+                                className="inline-flex items-center gap-1 text-[11px] font-medium text-[#1F4E43] underline decoration-[#1F4E43]/40 underline-offset-2 hover:decoration-[#1F4E43] dark:text-[#6EC5AD] dark:decoration-[#6EC5AD]/40"
+                              >
+                                <ExternalLink className="h-3 w-3" />
+                                Ver ficha en {item.source}
+                              </button>
+                            </div>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ol>
+                </div>
+              )}
+
+              {/* Prompt 6: Interactive local directory & read-only permission card */}
+              {msg.libraryAccessPrompt && (
+                <div
+                  className="w-full rounded-xl border border-[#C6D8D2] bg-[#F2F7F5] p-3 text-xs dark:border-[#2C4F45] dark:bg-[#182622]"
+                  data-testid="library-access-card"
+                >
+                  {(() => {
+                    const prompt = msg.libraryAccessPrompt!;
+                    const effectivePath = prompt.currentPath || localLibraryAccess?.libraryPath || '';
+                    const effectiveKind = prompt.pathKind || localLibraryAccess?.pathKind || null;
+                    const hasPath = effectivePath.trim().length > 0;
+                    return (
+                      <div className="space-y-2.5">
+                        <div className="flex items-start gap-2">
+                          <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[#1F4E43] dark:text-[#6EC5AD]" />
+                          <div className="min-w-0 flex-1">
+                            <p className="font-semibold text-[#183E35] dark:text-[#86D5BE]">
+                              {hasPath
+                                ? 'Autorizar revisión de tu biblioteca (solo lectura)'
+                                : 'Vincular carpeta de biblioteca o índice (.db)'}
+                            </p>
+                            <p className="mt-0.5 text-[11px] leading-snug text-[#39574F] dark:text-[#A9C7BE]">
+                              {hasPath
+                                ? 'Nunca se modifican, mueven ni borran archivos. Tu ruta se guarda solo en tu equipo.'
+                                : 'Elige tu carpeta de libros/NAS o un archivo SQLite (.db) como metadata.db de Calibre para cruzar qué tomos ya tienes.'}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="rounded-md border border-[#D4E3DD] bg-[#FAFDFB] px-2.5 py-1.5 font-mono text-[11px] text-[#2B433D] dark:border-[#264139] dark:bg-[#131F1C] dark:text-[#B9D6CE]">
+                          {hasPath ? (
+                            <span className="break-all">
+                              [{effectiveKind === 'sqlite' ? 'SQLite .db' : 'Carpeta'}] {effectivePath}
+                            </span>
+                          ) : (
+                            <span className="italic text-[#677D76] dark:text-[#7E9890]">
+                              Ninguna carpeta o índice (.db) seleccionado todavía
+                            </span>
+                          )}
+                        </div>
+
+                        {prompt.status === 'pending' ? (
+                          <div className="space-y-2">
+                            {onPickLocalLibraryTarget && (
+                              <div className="flex flex-wrap gap-1.5">
+                                <button
+                                  type="button"
+                                  data-testid="pick-library-dir-btn"
+                                  onClick={() => void onPickLocalLibraryTarget('directory')}
+                                  className="inline-flex items-center gap-1 rounded-md border border-[#B3CCC3] bg-white px-2.5 py-1 text-[11px] font-medium text-[#1F4E43] hover:bg-[#EAF2EF] dark:border-[#32594E] dark:bg-[#1D302A] dark:text-[#7FD1BA] dark:hover:bg-[#253D36]"
+                                >
+                                  <FolderOpen className="h-3 w-3" />
+                                  {hasPath ? 'Cambiar carpeta' : 'Elegir carpeta'}
+                                </button>
+                                <button
+                                  type="button"
+                                  data-testid="pick-library-db-btn"
+                                  onClick={() => void onPickLocalLibraryTarget('sqlite')}
+                                  className="inline-flex items-center gap-1 rounded-md border border-[#B3CCC3] bg-white px-2.5 py-1 text-[11px] font-medium text-[#1F4E43] hover:bg-[#EAF2EF] dark:border-[#32594E] dark:bg-[#1D302A] dark:text-[#7FD1BA] dark:hover:bg-[#253D36]"
+                                >
+                                  <Database className="h-3 w-3" />
+                                  Elegir índice (.db)
+                                </button>
+                              </div>
+                            )}
+
+                            {onResolveLibraryAccessPrompt && (
+                              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                                <button
+                                  type="button"
+                                  disabled={!hasPath || isThinking}
+                                  data-testid="library-allow-always-btn"
+                                  onClick={() =>
+                                    onResolveLibraryAccessPrompt(msg.id, prompt, 'granted_always')
+                                  }
+                                  className="rounded-md bg-[#1F4E43] px-2.5 py-1 text-[11px] font-medium text-[#FAF7F0] hover:bg-[#173D34] disabled:cursor-not-allowed disabled:opacity-50 dark:bg-[#2A6859] dark:hover:bg-[#337B6A]"
+                                >
+                                  Permitir siempre que sea necesario (solo lectura)
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={!hasPath || isThinking}
+                                  data-testid="library-allow-once-btn"
+                                  onClick={() =>
+                                    onResolveLibraryAccessPrompt(msg.id, prompt, 'granted_once')
+                                  }
+                                  className="rounded-md border border-[#1F4E43] bg-[#EAF2EF] px-2.5 py-1 text-[11px] font-medium text-[#1F4E43] hover:bg-[#DCEAE4] disabled:cursor-not-allowed disabled:opacity-50 dark:border-[#4E9A84] dark:bg-[#1B312B] dark:text-[#7FD1BA]"
+                                >
+                                  Permitir solo esta vez
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isThinking}
+                                  data-testid="library-decline-btn"
+                                  onClick={() =>
+                                    onResolveLibraryAccessPrompt(msg.id, prompt, 'declined')
+                                  }
+                                  className="rounded-md border border-[#CFC5B4] bg-[#F8F3E8] px-2.5 py-1 text-[11px] font-medium text-[#4C443B] hover:bg-[#ECE4D5] dark:border-[#4A4035] dark:bg-[#241E18] dark:text-[#D5CCC0]"
+                                >
+                                  Ahora no
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <p className="text-[11px] font-semibold text-[#1F4E43] dark:text-[#6EC5AD]">
+                            {prompt.status === 'granted_always'
+                              ? '✓ Permiso de solo lectura guardado para futuras consultas.'
+                              : prompt.status === 'granted_once'
+                                ? '✓ Lectura puntual autorizada (se volverá a preguntar la próxima vez).'
+                                : 'Lectura local omitida por ahora.'}
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })()}
+                </div>
+              )}
             </div>
           );
         })}
 
         {isThinking && (
-          <div className="inline-flex items-center gap-2 rounded-lg border border-[#DDD4C5] bg-[#FAF7F0] px-3 py-2 text-xs text-[#6B6155] dark:border-[#3A342C] dark:bg-[#27231E] dark:text-[#B8AEA0]">
-            <Loader2 className="h-3.5 w-3.5 animate-spin text-[#1F4E43] dark:text-[#6EC5AD]" />
-            <span>{assistantName} está pensando…</span>
+          <div
+            data-testid="assistant-thinking-indicator"
+            className="inline-flex items-center gap-2 rounded-lg border border-[#DDD4C5] bg-[#FAF7F0] px-3 py-2 text-xs text-[#6B6155] dark:border-[#3A342C] dark:bg-[#27231E] dark:text-[#B8AEA0]"
+          >
+            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#1F4E43] dark:text-[#6EC5AD]" />
+            <span>{toolProgressMessage || `${assistantName} está pensando…`}</span>
           </div>
         )}
 

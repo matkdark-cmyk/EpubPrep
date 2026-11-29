@@ -21,3 +21,4 @@ ai-config.json
 .ai-keystore.bin
 mascot-config.json
 mascot-overrides/
+local-library-access.json

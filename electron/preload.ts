@@ -6,6 +6,7 @@ import type {
   AiPersonaMode,
   AiSettingsUpdateInput,
   AiSettingsView,
+  AiToolProgressEvent,
   AppSettings,
   AppUpdateState,
   AutoOptimizeRequest,
@@ -21,6 +22,8 @@ import type {
   ExportBatchSummary,
   ExportBookRequest,
   ExportProgressEvent,
+  LocalLibraryAccessConfig,
+  LocalLibraryPermission,
   MascotPreferences,
   MascotPreferencesUpdateInput,
   MascotState,
@@ -156,6 +159,28 @@ const epubPrepApi: EpubPrepApi = {
     ipcRenderer.invoke('mascot:pick-override-asset', state),
   resetMascotOverrides: (state?: MascotState): Promise<MascotPreferences> =>
     ipcRenderer.invoke('mascot:reset-overrides', state),
+  getLocalLibraryAccess: (): Promise<LocalLibraryAccessConfig> =>
+    ipcRenderer.invoke('library:get-access'),
+  saveLocalLibraryAccess: (partial: {
+    libraryPath?: string;
+    permission?: LocalLibraryPermission;
+  }): Promise<LocalLibraryAccessConfig> => ipcRenderer.invoke('library:save-access', partial),
+  pickLocalLibraryTarget: (
+    mode?: 'directory' | 'sqlite'
+  ): Promise<LocalLibraryAccessConfig | null> => ipcRenderer.invoke('library:pick-target', mode),
+  revokeLocalLibraryAccess: (): Promise<LocalLibraryAccessConfig> =>
+    ipcRenderer.invoke('library:revoke-access'),
+  openExternalHttpsUrl: (url: string): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('ai:open-external-https', url),
+  onAiToolProgress: (listener: (event: AiToolProgressEvent) => void): (() => void) => {
+    const handler = (_ipcEvent: Electron.IpcRendererEvent, payload: AiToolProgressEvent) => {
+      listener(payload);
+    };
+    ipcRenderer.on('ai:tool-progress', handler);
+    return () => {
+      ipcRenderer.removeListener('ai:tool-progress', handler);
+    };
+  },
 };
 
 contextBridge.exposeInMainWorld('epubPrep', epubPrepApi);

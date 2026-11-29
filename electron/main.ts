@@ -4,9 +4,14 @@ import path from 'node:path';
 import { app, BrowserWindow, dialog, ipcMain, safeStorage, session, shell } from 'electron';
 import sharp from 'sharp';
 import { AiChatService } from './ai/chatService.ts';
+import {
+  isValidLocalLibraryPermission,
+  LocalLibraryAccessStore,
+} from './ai/localLibraryStore.ts';
 import { isValidMascotState, MascotAssetStore } from './ai/mascotStore.ts';
 import { testAiProviderConnection } from './ai/providerAdapter.ts';
 import { AiSecretStore } from './ai/secretStore.ts';
+import { validateSafeHttpsUrl } from './ai/urlSafety.ts';
 import { createUserDataDatabase, type EpubPrepDatabase } from './db/sqlite.ts';
 import { scanEpubPaths } from './epub/reader.ts';
 import {
@@ -54,6 +59,8 @@ import type {
   EpubBook,
   ExportBatchSummary,
   ExportBookRequest,
+  LocalLibraryAccessConfig,
+  LocalLibraryPermission,
   MascotPreferences,
   MascotPreferencesUpdateInput,
   MascotState,
@@ -75,6 +82,7 @@ let db: EpubPrepDatabase | null = null;
 let aiSecretStore: AiSecretStore | null = null;
 let aiChatService: AiChatService | null = null;
 let mascotAssetStore: MascotAssetStore | null = null;
+let localLibraryStore: LocalLibraryAccessStore | null = null;
 let updater: AutoUpdaterController | null = null;
 let downloadsWatcher: DownloadsWatcher | null = null;
 let isHandlingFatalError = false;
@@ -167,10 +175,21 @@ function getAiSecretStore(): AiSecretStore {
   return aiSecretStore;
 }
 
+function getLocalLibraryStore(): LocalLibraryAccessStore {
+  if (!localLibraryStore) {
+    localLibraryStore = new LocalLibraryAccessStore({
+      userDataDir: app.getPath('userData'),
+    });
+  }
+  return localLibraryStore;
+}
+
 function getAiChatService(): AiChatService {
   if (!aiChatService) {
     aiChatService = new AiChatService({
       secretStore: getAiSecretStore(),
+      getSearchSources: () => getDb().listSearchSources(),
+      localLibraryStore: getLocalLibraryStore(),
     });
   }
   return aiChatService;
@@ -845,19 +864,35 @@ function registerIpcHandlers(): void {
     return getAiChatService().resetSession();
   });
 
-  ipcMain.handle('ai:chat', async (_event, payload: unknown): Promise<AiChatResponse> => {
+  ipcMain.handle('ai:chat', async (event, payload: unknown): Promise<AiChatResponse> => {
     const req = payload as AiChatRequest;
     const settings = getDb().getSettings();
-    return getAiChatService().handleChatMessage({
-      message: typeof req?.message === 'string' ? req.message : '',
-      sessionId: typeof req?.sessionId === 'string' ? req.sessionId : undefined,
-      books: Array.isArray(req?.books) ? req.books : [],
-      draftsById: req?.draftsById && typeof req.draftsById === 'object' ? req.draftsById : {},
-      proposalsById:
-        req?.proposalsById && typeof req.proposalsById === 'object' ? req.proposalsById : {},
-      libraryContext: Array.isArray(req?.libraryContext) ? req.libraryContext : [],
-      defaultDestinationPath: req?.defaultDestinationPath || settings.nasIngestPath,
-    });
+    try {
+      return await getAiChatService().handleChatMessage(
+        {
+          message: typeof req?.message === 'string' ? req.message : '',
+          sessionId: typeof req?.sessionId === 'string' ? req.sessionId : undefined,
+          oneTimeLibraryApproval: req?.oneTimeLibraryApproval === true,
+          books: Array.isArray(req?.books) ? req.books : [],
+          draftsById: req?.draftsById && typeof req.draftsById === 'object' ? req.draftsById : {},
+          proposalsById:
+            req?.proposalsById && typeof req.proposalsById === 'object' ? req.proposalsById : {},
+          libraryContext: Array.isArray(req?.libraryContext) ? req.libraryContext : [],
+          defaultDestinationPath: req?.defaultDestinationPath || settings.nasIngestPath,
+        },
+        {
+          onToolProgress: (message) => {
+            if (!event.sender.isDestroyed()) {
+              event.sender.send('ai:tool-progress', { active: true, message });
+            }
+          },
+        }
+      );
+    } finally {
+      if (!event.sender.isDestroyed()) {
+        event.sender.send('ai:tool-progress', { active: false, message: '' });
+      }
+    }
   });
 
   ipcMain.handle(
@@ -927,6 +962,82 @@ function registerIpcHandlers(): void {
     (_event, state?: unknown): MascotPreferences => {
       const targetState = isValidMascotState(state) ? (state as MascotState) : undefined;
       return getMascotStore().resetOverrides(targetState);
+    }
+  );
+
+  // Prompt 6: Local-only library directory / SQLite (.db) access config & strict https:// opener
+  ipcMain.handle('library:get-access', (): LocalLibraryAccessConfig => {
+    return getLocalLibraryStore().getConfig();
+  });
+
+  ipcMain.handle(
+    'library:save-access',
+    (_event, partial: unknown): LocalLibraryAccessConfig => {
+      const obj = partial && typeof partial === 'object' ? (partial as Record<string, unknown>) : {};
+      const libraryPath = typeof obj.libraryPath === 'string' ? obj.libraryPath : undefined;
+      const permission: LocalLibraryPermission | undefined = isValidLocalLibraryPermission(
+        obj.permission
+      )
+        ? obj.permission
+        : undefined;
+      return getLocalLibraryStore().saveConfig({ libraryPath, permission });
+    }
+  );
+
+  ipcMain.handle(
+    'library:pick-target',
+    async (_event, mode?: unknown): Promise<LocalLibraryAccessConfig | null> => {
+      const win = BrowserWindow.getFocusedWindow() ?? mainWindow;
+      const isSqlitePicker = mode === 'sqlite';
+      const dialogOptions: Electron.OpenDialogOptions = isSqlitePicker
+        ? {
+            title: 'Seleccionar índice SQLite (.db / .sqlite) en modo solo lectura',
+            properties: ['openFile'],
+            filters: [
+              {
+                name: 'Bases de datos SQLite (Calibre / índice local)',
+                extensions: ['db', 'sqlite', 'sqlite3'],
+              },
+            ],
+          }
+        : {
+            title: 'Seleccionar carpeta de biblioteca o NAS (solo lectura)',
+            properties: ['openDirectory'],
+          };
+
+      const result = win
+        ? await dialog.showOpenDialog(win, dialogOptions)
+        : await dialog.showOpenDialog(dialogOptions);
+
+      if (result.canceled || result.filePaths.length === 0) {
+        return null;
+      }
+
+      return getLocalLibraryStore().saveConfig({ libraryPath: result.filePaths[0] });
+    }
+  );
+
+  ipcMain.handle('library:revoke-access', (): LocalLibraryAccessConfig => {
+    return getLocalLibraryStore().revokeAndForget();
+  });
+
+  ipcMain.handle(
+    'ai:open-external-https',
+    async (_event, rawUrl: unknown): Promise<{ ok: boolean; error?: string }> => {
+      const validation = validateSafeHttpsUrl(rawUrl);
+      if (!validation.ok) {
+        return validation;
+      }
+      try {
+        await shell.openExternal(validation.url);
+        return { ok: true };
+      } catch (error) {
+        appendErrorLog('ai:open-external-https', error);
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : 'No se pudo abrir el enlace externo.',
+        };
+      }
     }
   );
 }

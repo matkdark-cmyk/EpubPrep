@@ -8,8 +8,13 @@ import type {
   AiPendingConfirmation,
   BookDraft,
   BookNormalizationProposal,
+  CatalogSourceItem,
   EpubBook,
   LibraryBookSummaryItem,
+  LocalLibraryAccessConfig,
+  ScanLocalLibraryResult,
+  SearchCatalogSourcesResult,
+  SearchSourceConfig,
   SelectedCoverDraft,
 } from '../../src/types/epub.ts';
 import {
@@ -17,12 +22,19 @@ import {
   scoreCoverCandidate,
   selectBestCoverForBook,
 } from '../normalizer/autoOptimizer.ts';
+import {
+  crossReferenceCatalogWithLocal,
+  scanLocalLibrary,
+  searchCatalogSources,
+} from './catalogAndLocalScanner.ts';
 import type {
   ProviderAdapterOptions,
   UnifiedToolCall,
   UnifiedToolDefinition,
 } from './providerAdapter.ts';
 import type { DecryptedAiConfig } from './secretStore.ts';
+
+export { crossReferenceCatalogWithLocal, scanLocalLibrary, searchCatalogSources };
 
 /**
  * Tool catalog exposed exclusively in 'librarian' mode.
@@ -133,6 +145,53 @@ export const LIBRARY_TOOL_DEFINITIONS: UnifiedToolDefinition[] = [
       },
     },
   },
+  {
+    name: 'search_catalog_sources',
+    description:
+      'Consulta en solo lectura las fuentes de búsqueda activas en Ajustes (Kobo Store, Apple Books, Google Books, Open Library y Wikidata) para obtener el listado oficial de una saga, autor o libro, año, resolución de portada y enlaces de referencia https:// (no descarga .epub). Funciona incluso con 0 libros en la mesa.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: 'Nombre de la saga, autor o título a buscar.',
+        },
+        type: {
+          type: 'string',
+          enum: ['series', 'author', 'title'],
+          description: 'Tipo de consulta: "series", "author" o "title".',
+        },
+        maxResults: {
+          type: 'number',
+          description: 'Máximo de resultados a devolver (opcional, por defecto 15).',
+        },
+      },
+      required: ['query', 'type'],
+    },
+  },
+  {
+    name: 'scan_local_library',
+    description:
+      'Revisa en modo estrictamente de solo lectura la carpeta de biblioteca o índice SQLite (.db) vinculado localmente para detectar qué libros de una saga o autor ya posee el usuario. Respeta siempre la compuerta de permisos en el proceso principal; nunca modifica, mueve ni borra archivos. Funciona incluso con 0 libros en la mesa.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: 'Nombre de la saga o título a buscar en la biblioteca local.',
+        },
+        author: {
+          type: 'string',
+          description: 'Autor opcional para afinar las coincidencias.',
+        },
+        oneTimeApproved: {
+          type: 'boolean',
+          description: 'Solo lectura puntual; únicamente surte efecto si el usuario lo aprobó explícitamente en la interfaz.',
+        },
+      },
+      required: ['query'],
+    },
+  },
 ];
 
 /**
@@ -190,12 +249,21 @@ export interface ToolExecutionContext {
   defaultDestinationPath?: string;
   aiConfig?: DecryptedAiConfig | null;
   adapterOptions?: ProviderAdapterOptions;
+  searchSources?: SearchSourceConfig[];
+  localLibraryConfig?: LocalLibraryAccessConfig;
+  userValidatedOneTimeApproval?: boolean;
+  providerTimeoutMs?: number;
+  onToolProgress?: (message: string) => void;
 }
 
 export interface ToolExecutionOutput {
   actions: AiAppliedToolAction[];
   pendingConfirmation?: AiPendingConfirmation;
   summaries: string[];
+  catalogResult?: SearchCatalogSourcesResult;
+  localScanResult?: ScanLocalLibraryResult;
+  crossReferencedCatalog?: CatalogSourceItem[];
+  readOnlyToolReports: Array<{ toolName: string; payload: unknown }>;
 }
 
 function rankBookQuality(book: EpubBook, draft?: BookDraft): number {
@@ -238,6 +306,9 @@ export async function executeLibraryToolCalls(
   const actions: AiAppliedToolAction[] = [];
   const summaries: string[] = [];
   let pendingConfirmation: AiPendingConfirmation | undefined;
+  let catalogResult: SearchCatalogSourcesResult | undefined;
+  let localScanResult: ScanLocalLibraryResult | undefined;
+  const readOnlyToolReports: Array<{ toolName: string; payload: unknown }> = [];
 
   const bookMap = new Map(context.books.map((b) => [b.id, b]));
 
@@ -458,6 +529,115 @@ export async function executeLibraryToolCalls(
           `Preparé la confirmación para exportar ${targetIds.length} ${targetIds.length === 1 ? 'libro' : 'libros'} hacia ${destinationPath}. Confirma en la tarjeta antes de escribir en disco.`
         );
       }
+      continue;
+    }
+
+    if (call.name === 'search_catalog_sources') {
+      const query = typeof call.arguments.query === 'string' ? call.arguments.query.trim() : '';
+      const rawType = call.arguments.type;
+      const type: 'series' | 'author' | 'title' =
+        rawType === 'author' || rawType === 'title' ? rawType : 'series';
+      const maxResults =
+        typeof call.arguments.maxResults === 'number' && Number.isFinite(call.arguments.maxResults)
+          ? call.arguments.maxResults
+          : undefined;
+
+      context.onToolProgress?.('Consultando fuentes de búsqueda activas…');
+      catalogResult = await searchCatalogSources(
+        { query, type, maxResults },
+        {
+          searchSources: context.searchSources,
+          fetchFn: context.adapterOptions?.fetchFn,
+          timeoutMs: context.providerTimeoutMs,
+        }
+      );
+      readOnlyToolReports.push({
+        toolName: 'search_catalog_sources',
+        payload: catalogResult,
+      });
+      summaries.push(
+        catalogResult.items.length > 0
+          ? `Consulté ${catalogResult.sourcesConsulted.join(', ') || 'las fuentes activas'} y encontré ${catalogResult.items.length} referencia(s) para «${query}».`
+          : `Consulté las fuentes activas para «${query}» sin encontrar coincidencias claras.`
+      );
+      continue;
+    }
+
+    if (call.name === 'scan_local_library') {
+      const query = typeof call.arguments.query === 'string' ? call.arguments.query.trim() : '';
+      const author =
+        typeof call.arguments.author === 'string' && call.arguments.author.trim()
+          ? call.arguments.author.trim()
+          : undefined;
+
+      context.onToolProgress?.('Revisando tu biblioteca local en modo solo lectura…');
+      const localConfig: LocalLibraryAccessConfig = context.localLibraryConfig ?? {
+        libraryPath: '',
+        pathKind: null,
+        permission: 'unset',
+        updatedAt: '',
+      };
+
+      localScanResult = scanLocalLibrary(
+        { query, author },
+        {
+          config: localConfig,
+          // Strictly bound to explicit UI approval, never LLM tool arguments
+          userValidatedOneTimeApproval: context.userValidatedOneTimeApproval === true,
+        }
+      );
+      readOnlyToolReports.push({
+        toolName: 'scan_local_library',
+        payload: localScanResult,
+      });
+
+      if (localScanResult.status === 'ok') {
+        summaries.push(
+          `Revisé tu biblioteca en modo solo lectura y encontré ${localScanResult.matches.length} coincidencia(s) para «${query}».`
+        );
+      } else if (localScanResult.status === 'needs_directory') {
+        summaries.push(
+          'Aún no has vinculado una carpeta de biblioteca o índice SQLite (.db) para cruzar qué libros ya tienes.'
+        );
+      } else if (localScanResult.status === 'needs_permission') {
+        summaries.push(
+          'Necesito tu permiso explícito de solo lectura antes de revisar los archivos de tu biblioteca.'
+        );
+      } else {
+        summaries.push(
+          localScanResult.note ||
+            'La carpeta o NAS configurado no está accesible en este momento.'
+        );
+      }
+    }
+  }
+
+  let crossReferencedCatalog: CatalogSourceItem[] | undefined;
+  if (catalogResult && catalogResult.items.length > 0) {
+    if (localScanResult?.status === 'ok') {
+      const tableSummaries = context.books.map((b) => ({
+        title: context.draftsById[b.id]?.title || b.title,
+        series: context.draftsById[b.id]?.series ?? b.series,
+        seriesIndex: context.draftsById[b.id]?.seriesIndex ?? b.seriesIndex,
+      }));
+      crossReferencedCatalog = crossReferenceCatalogWithLocal(
+        catalogResult.items,
+        localScanResult.matches,
+        tableSummaries
+      );
+    } else if (context.books.length > 0) {
+      const tableSummaries = context.books.map((b) => ({
+        title: context.draftsById[b.id]?.title || b.title,
+        series: context.draftsById[b.id]?.series ?? b.series,
+        seriesIndex: context.draftsById[b.id]?.seriesIndex ?? b.seriesIndex,
+      }));
+      crossReferencedCatalog = crossReferenceCatalogWithLocal(
+        catalogResult.items,
+        [],
+        tableSummaries
+      );
+    } else {
+      crossReferencedCatalog = catalogResult.items;
     }
   }
 
@@ -465,5 +645,9 @@ export async function executeLibraryToolCalls(
     actions,
     pendingConfirmation,
     summaries,
+    catalogResult,
+    localScanResult,
+    crossReferencedCatalog,
+    readOnlyToolReports,
   };
 }
