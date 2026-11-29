@@ -1,0 +1,579 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  BookOpen,
+  Check,
+  CheckCircle2,
+  Loader2,
+  Maximize2,
+  Minimize2,
+  Moon,
+  RotateCcw,
+  Send,
+  Settings,
+  ShieldAlert,
+  Sparkles,
+  User,
+  Wand2,
+  X,
+} from 'lucide-react';
+import { MASCOT_SIZE_PX } from '../lib/mascotState.ts';
+import type {
+  AiChatMessage,
+  AiPendingConfirmation,
+  AiPersonaMode,
+  AiSettingsView,
+  MascotSize,
+  MascotState,
+  ProactiveSuggestion,
+} from '../types/epub.ts';
+
+export interface AssistantCloudProps {
+  isOpen: boolean;
+  mode: AiPersonaMode;
+  mascotState: MascotState;
+  mascotVisible: boolean;
+  mascotSize: MascotSize;
+  aiSettings: AiSettingsView;
+  isConfigured: boolean;
+  messages: AiChatMessage[];
+  isThinking: boolean;
+  lastError: string | null;
+  proactiveSuggestions: ProactiveSuggestion[];
+  onSendMessage: (message: string) => void;
+  onRunAutoOptimize: () => void;
+  onConfirmAction: (messageId: string, confirmation: AiPendingConfirmation) => void;
+  onCancelAction: (messageId: string) => void;
+  onDismissError: () => void;
+  onResetChat: () => void;
+  onOpenAiSettings: () => void;
+  onClose: () => void;
+}
+
+export const LIBRARIAN_QUICK_QUESTIONS: ReadonlyArray<{
+  id: string;
+  label: string;
+  prompt: string;
+}> = [
+  {
+    id: 'saga-order',
+    label: '¿Cuál es el orden correcto de esta saga?',
+    prompt: '¿Cuál es el orden correcto de esta saga según su publicación oficial?',
+  },
+  {
+    id: 'auto-optimize',
+    label: 'Auto-ordena y elige las mejores portadas',
+    prompt: 'Auto-ordena las sagas y selecciona las mejores portadas HD sin degradar las originales.',
+  },
+  {
+    id: 'missing-or-dups',
+    label: '¿Qué libros me faltan o están duplicados?',
+    prompt: '¿Qué libros me faltan en mis sagas o están duplicados en la sesión actual?',
+  },
+  {
+    id: 'review-and-nas',
+    label: 'Revisa títulos en español y prepara envío al NAS',
+    prompt: 'Revisa la ortografía y mayúsculas de los títulos en español y prepara la confirmación de envío al NAS.',
+  },
+];
+
+/**
+ * Floating context cloud anchored directly above the animated worm mascot.
+ * Replaces the temporary slide-over drawer from Prompt 4, connecting directly to
+ * useAssistant and personaManager while keeping session history across minimize/reopen.
+ */
+export function AssistantCloud({
+  isOpen,
+  mode,
+  mascotState,
+  mascotVisible,
+  mascotSize,
+  aiSettings,
+  isConfigured,
+  messages,
+  isThinking,
+  lastError,
+  proactiveSuggestions,
+  onSendMessage,
+  onRunAutoOptimize,
+  onConfirmAction,
+  onCancelAction,
+  onDismissError,
+  onResetChat,
+  onOpenAiSettings,
+  onClose,
+}: AssistantCloudProps) {
+  const [inputValue, setInputValue] = useState('');
+  const [isExpanded, setIsExpanded] = useState(false);
+  const endRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    endRef.current?.scrollIntoView?.({ behavior: 'smooth' });
+  }, [isOpen, messages, isThinking]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose]);
+
+  if (!isOpen) return null;
+
+  const isSleeping = !isConfigured || mascotState === 'sleeping';
+  const isPersonal = !isSleeping && mode === 'assistant';
+  const assistantName = aiSettings.assistantName.trim() || 'Nova';
+  const returnPhrase = aiSettings.returnLibraryPhrase.trim() || 'vuelve a la biblioteca';
+
+  const statusBadge = isSleeping
+    ? {
+        label: 'Durmiendo',
+        className:
+          'border-[#D4CBB9] bg-[#EFE9DC] text-[#5C5347] dark:border-[#3E372F] dark:bg-[#2A2520] dark:text-[#B8AEA0]',
+      }
+    : isPersonal
+      ? {
+          label: 'Modo Asistente Personal',
+          className:
+            'border-indigo-300 bg-indigo-50 text-indigo-800 dark:border-indigo-700/70 dark:bg-indigo-950/60 dark:text-indigo-200',
+        }
+      : {
+          label: 'Modo Bibliotecario',
+          className:
+            'border-[#B8D2C8] bg-[#EAF2EF] text-[#1F4E43] dark:border-[#305A4D] dark:bg-[#192B26] dark:text-[#6EC5AD]',
+        };
+
+  const mascotHeightPx = mascotVisible ? (MASCOT_SIZE_PX[mascotSize] ?? 120) : 0;
+  const bottomOffsetPx = mascotVisible ? mascotHeightPx + 32 : 20;
+
+  const submitCurrentInput = () => {
+    const trimmed = inputValue.trim();
+    if (!trimmed || isThinking || isSleeping) return;
+    setInputValue('');
+    onSendMessage(trimmed);
+  };
+
+  const handleFormSubmit = (event: React.FormEvent) => {
+    event.preventDefault();
+    submitCurrentInput();
+  };
+
+  const handleTextareaKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault();
+      submitCurrentInput();
+    }
+  };
+
+  return (
+    <section
+      role="dialog"
+      aria-modal="false"
+      aria-label={`Nube de ${assistantName}`}
+      data-testid="assistant-cloud"
+      data-cloud-state={isSleeping ? 'sleeping' : mode}
+      style={{ bottom: `${bottomOffsetPx}px` }}
+      className={`mascot-cloud-enter book-paper fixed right-5 z-50 flex flex-col rounded-2xl border shadow-2xl transition-[width,height] duration-200 ${
+        isPersonal
+          ? 'border-indigo-300/80 dark:border-indigo-700/60'
+          : 'border-[#CFC5B4] dark:border-[#3D362E]'
+      } ${
+        isExpanded
+          ? 'h-[min(74vh,640px)] w-[min(92vw,520px)]'
+          : 'h-[min(64vh,500px)] w-[min(92vw,390px)]'
+      }`}
+    >
+      {/* 1. Header */}
+      <header className="flex items-center justify-between gap-2 border-b border-[#DDD4C5] px-4 py-3 dark:border-[#332D27]">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <div
+            className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border ${
+              isSleeping
+                ? 'border-[#D4CBB9] bg-[#F2ECE0] text-[#6B6155] dark:border-[#3E372F] dark:bg-[#27231E] dark:text-[#A89E90]'
+                : isPersonal
+                  ? 'border-indigo-300 bg-indigo-50 text-indigo-700 dark:border-indigo-700/70 dark:bg-indigo-950/60 dark:text-indigo-300'
+                  : 'border-[#C6D8D2] bg-[#EAF2EF] text-[#1F4E43] dark:border-[#2C4F45] dark:bg-[#192824] dark:text-[#6EC5AD]'
+            }`}
+          >
+            {isSleeping ? (
+              <Moon className="h-4 w-4" />
+            ) : isPersonal ? (
+              <User className="h-4 w-4" />
+            ) : (
+              <BookOpen className="h-4 w-4" />
+            )}
+          </div>
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <h2 className="truncate text-sm font-semibold text-[#1E1B18] dark:text-[#F2EDE4]">
+                {assistantName}
+              </h2>
+              <span
+                className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold leading-none whitespace-nowrap ${statusBadge.className}`}
+                data-testid="assistant-cloud-status"
+              >
+                {statusBadge.label}
+              </span>
+            </div>
+            <p className="truncate text-[11px] text-[#6B6155] dark:text-[#A39A8C]">
+              {isSleeping
+                ? 'Sin proveedor de IA activo'
+                : isPersonal
+                  ? `Di «${returnPhrase}» para volver`
+                  : `${aiSettings.model}`}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-0.5">
+          <button
+            type="button"
+            onClick={() => setIsExpanded((prev) => !prev)}
+            title={isExpanded ? 'Contraer nube' : 'Expandir nube'}
+            aria-label={isExpanded ? 'Contraer nube' : 'Expandir nube'}
+            className="rounded-md p-1.5 text-[#6B6155] transition-colors hover:bg-[#ECE4D5] hover:text-[#1E1B18] dark:text-[#A39A8C] dark:hover:bg-[#322D27] dark:hover:text-[#F0EBE1]"
+          >
+            {isExpanded ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+          </button>
+          <button
+            type="button"
+            onClick={onResetChat}
+            title="Limpiar chat"
+            aria-label="Limpiar chat"
+            className="rounded-md p-1.5 text-[#6B6155] transition-colors hover:bg-[#ECE4D5] hover:text-[#1E1B18] dark:text-[#A39A8C] dark:hover:bg-[#322D27] dark:hover:text-[#F0EBE1]"
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            title="Minimizar nube (Escape)"
+            aria-label="Cerrar nube del asistente"
+            data-testid="assistant-cloud-close"
+            className="rounded-md p-1.5 text-[#6B6155] transition-colors hover:bg-[#ECE4D5] hover:text-[#1E1B18] dark:text-[#A39A8C] dark:hover:bg-[#322D27] dark:hover:text-[#F0EBE1]"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      </header>
+
+      {/* 2. Top Zone: Context Quick Questions / Mode Action / Sleeping Card */}
+      <div className="border-b border-[#E5DDD0] bg-[#F4EEE2]/70 px-4 py-2.5 dark:border-[#2E2923] dark:bg-[#1B1815]">
+        {isSleeping ? (
+          <div className="space-y-2.5" data-testid="assistant-sleeping-panel">
+            <p className="text-xs leading-relaxed text-[#4C443B] dark:text-[#C4BBB0]">
+              <strong>{assistantName}</strong> está descansando porque aún no hay un proveedor de IA
+              conectado. Conecta tu clave cifrada en Ajustes o usa el auto-ordenado local sin IA.
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={onOpenAiSettings}
+                data-testid="assistant-connect-ai-btn"
+                className="inline-flex items-center gap-1.5 rounded-md bg-[#1F4E43] px-3 py-1.5 text-xs font-medium text-[#FAF7F0] transition-colors hover:bg-[#173D34] dark:bg-[#2A6859] dark:hover:bg-[#337B6A] whitespace-nowrap"
+              >
+                <Settings className="h-3.5 w-3.5" />
+                Conectar IA en Ajustes
+              </button>
+              <button
+                type="button"
+                onClick={onRunAutoOptimize}
+                data-testid="assistant-local-optimize-btn"
+                className="inline-flex items-center gap-1.5 rounded-md border border-[#CFC5B4] bg-[#F8F3E8] px-3 py-1.5 text-xs font-medium text-[#2E2924] transition-colors hover:bg-[#ECE4D5] dark:border-[#3E372F] dark:bg-[#27231E] dark:text-[#E5DFD3] dark:hover:bg-[#322D27] whitespace-nowrap"
+              >
+                <Wand2 className="h-3.5 w-3.5 text-[#1F4E43] dark:text-[#6EC5AD]" />
+                Usar auto-ordenado local (sin IA)
+              </button>
+            </div>
+          </div>
+        ) : isPersonal ? (
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] text-[#5C5347] dark:text-[#A89E90]">
+              Conversación personal activa (herramientas de biblioteca pausadas).
+            </span>
+            <button
+              type="button"
+              onClick={() => onSendMessage(returnPhrase)}
+              disabled={isThinking}
+              data-testid="assistant-return-library-btn"
+              className="shrink-0 rounded-md border border-indigo-300 bg-indigo-50 px-2.5 py-1 text-[11px] font-medium text-indigo-800 transition-colors hover:bg-indigo-100 disabled:opacity-50 dark:border-indigo-700/70 dark:bg-indigo-950/60 dark:text-indigo-200 dark:hover:bg-indigo-900/60 whitespace-nowrap"
+            >
+              Volver a la biblioteca
+            </button>
+          </div>
+        ) : (
+          <div className="space-y-1.5" data-testid="assistant-librarian-chips">
+            <p className="text-[10px] font-semibold uppercase tracking-wide text-[#756A5C] dark:text-[#968D80]">
+              Acciones rápidas
+            </p>
+            <div className="flex flex-wrap gap-1.5">
+              {LIBRARIAN_QUICK_QUESTIONS.map((q) => (
+                <button
+                  key={q.id}
+                  type="button"
+                  disabled={isThinking}
+                  onClick={() => onSendMessage(q.prompt)}
+                  data-testid={`quick-chip-${q.id}`}
+                  className="rounded-md border border-[#D4CBB9] bg-[#FAF7F0] px-2.5 py-1 text-left text-[11px] font-medium text-[#2E2924] transition-colors hover:border-[#1F4E43] hover:bg-[#EAF2EF] hover:text-[#1F4E43] disabled:opacity-50 dark:border-[#3A342C] dark:bg-[#24201B] dark:text-[#E5DFD3] dark:hover:border-[#4E9A84] dark:hover:bg-[#1A2D28] dark:hover:text-[#6EC5AD]"
+                >
+                  {q.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* 3. Center Zone: Scrollable Conversation, Proactive 1-Click Cards & Confirmations */}
+      <div className="flex-1 space-y-3 overflow-y-auto px-4 py-3">
+        {lastError && (
+          <div
+            role="alert"
+            className="flex items-start justify-between gap-2 rounded-lg border border-[#D9B6B1] bg-[#FBF2F0] px-3 py-2 text-xs text-[#7A2722] dark:border-[#5C2B28] dark:bg-[#2C1817] dark:text-[#F0C2BE]"
+          >
+            <div className="flex items-start gap-2">
+              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span className="leading-snug">{lastError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={onDismissError}
+              aria-label="Cerrar aviso de error"
+              className="rounded p-0.5 hover:bg-[#F3DFDC] dark:hover:bg-[#3E2220]"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Proactive 1-click suggestion cards (Librarian mode only) */}
+        {!isPersonal && proactiveSuggestions.length > 0 && (
+          <div className="space-y-2" data-testid="assistant-proactive-cards">
+            {proactiveSuggestions.map((item) => (
+              <div
+                key={item.id}
+                className="rounded-lg border border-[#E2BE88] bg-[#FDF6E7] p-2.5 dark:border-[#63431B] dark:bg-[#2B2115]"
+              >
+                <div className="flex items-start gap-2">
+                  <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#9A5B13] dark:text-[#E8B162]" />
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    <p className="text-xs font-semibold text-[#5E3409] dark:text-[#F3CA8A]">
+                      {item.title}
+                    </p>
+                    <p className="text-[11px] leading-snug text-[#7C4C17] dark:text-[#D9B67F]">
+                      {item.description}
+                    </p>
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                      <button
+                        type="button"
+                        disabled={isThinking}
+                        onClick={() => {
+                          if (item.actionKind === 'optimize' && isSleeping) {
+                            onRunAutoOptimize();
+                          } else if (item.actionKind === 'optimize') {
+                            onRunAutoOptimize();
+                          } else if (!isSleeping) {
+                            onSendMessage(item.actionPrompt);
+                          } else {
+                            onOpenAiSettings();
+                          }
+                        }}
+                        className="rounded-md bg-[#9A5B13] px-2.5 py-1 text-[11px] font-medium text-[#FAF7F0] transition-colors hover:bg-[#7D490E] disabled:opacity-50 dark:bg-[#B06C1E] dark:hover:bg-[#C47C29]"
+                      >
+                        Sí, hazlo por mí
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Empty state hint inside conversation */}
+        {messages.length === 0 && !isSleeping && (
+          <div className="rounded-lg border border-dashed border-[#D4CBB9] px-3.5 py-4 text-center text-xs text-[#6B6155] dark:border-[#3A342C] dark:text-[#A39A8C]">
+            {isPersonal
+              ? `Hola, soy ${assistantName}. Pregúntame lo que necesites.`
+              : 'Elige una acción rápida arriba o escríbeme qué necesitas ordenar, revisar o preparar para tu Kobo y NAS.'}
+          </div>
+        )}
+
+        {/* Messages */}
+        {messages.map((msg) => {
+          const isUser = msg.role === 'user';
+          return (
+            <div
+              key={msg.id}
+              className={`flex flex-col gap-1.5 ${isUser ? 'items-end' : 'items-start'}`}
+            >
+              <div
+                className={`max-w-[88%] rounded-xl px-3 py-2 text-xs leading-relaxed whitespace-pre-wrap ${
+                  isUser
+                    ? 'bg-[#1F4E43] text-[#FAF7F0] dark:bg-[#2A6859]'
+                    : msg.isError
+                      ? 'border border-[#D9B6B1] bg-[#FBF2F0] text-[#7A2722] dark:border-[#5C2B28] dark:bg-[#2C1817] dark:text-[#F0C2BE]'
+                      : msg.isModeTransition
+                        ? 'border border-indigo-300 bg-indigo-50/90 text-indigo-950 dark:border-indigo-700/60 dark:bg-indigo-950/50 dark:text-indigo-100'
+                        : 'border border-[#DDD4C5] bg-[#FAF7F0] text-[#1E1B18] dark:border-[#3A342C] dark:bg-[#27231E] dark:text-[#EDE8DF]'
+                }`}
+              >
+                {msg.content}
+              </div>
+
+              {/* Applied reversible tool badges */}
+              {msg.actions && msg.actions.length > 0 && (
+                <div className="flex flex-wrap gap-1">
+                  {msg.actions.map((action, idx) => (
+                    <span
+                      key={`${msg.id}-act-${idx}`}
+                      className="inline-flex items-center gap-1 rounded border border-[#C6D8D2] bg-[#F2F7F5] px-2 py-0.5 text-[10px] font-medium text-[#1F4E43] dark:border-[#2C4F45] dark:bg-[#192824] dark:text-[#6EC5AD]"
+                    >
+                      <CheckCircle2 className="h-3 w-3" />
+                      {action.summary}
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              {/* Mandatory 1-click confirmation card for discard_duplicates & prepare_nas_export */}
+              {msg.pendingConfirmation && (
+                <div
+                  className="w-full rounded-lg border border-[#C98A3A] bg-[#FDF6E7] p-3 text-xs dark:border-[#7B5220] dark:bg-[#2C2012]"
+                  data-testid="assistant-confirmation-card"
+                >
+                  <div className="flex items-start gap-2">
+                    <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-[#9A5B13] dark:text-[#F0C178]" />
+                    <div className="min-w-0 flex-1 space-y-1.5">
+                      <p className="font-semibold text-[#5E3409] dark:text-[#F5CF92]">
+                        {msg.pendingConfirmation.title}
+                      </p>
+                      <p className="text-[11px] leading-snug text-[#7C4C17] dark:text-[#DEC08D]">
+                        {msg.pendingConfirmation.summary}
+                      </p>
+                      {msg.pendingConfirmation.details.length > 0 && (
+                        <ul className="space-y-0.5 text-[11px] text-[#6B4214] dark:text-[#D1B27D]">
+                          {msg.pendingConfirmation.details.slice(0, 4).map((detail, i) => (
+                            <li key={i} className="truncate">
+                              • {detail}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                      {msg.pendingConfirmation.status === 'pending' ? (
+                        <div className="flex flex-wrap items-center gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => onConfirmAction(msg.id, msg.pendingConfirmation!)}
+                            className="inline-flex items-center gap-1 rounded-md bg-[#1F4E43] px-2.5 py-1 text-[11px] font-medium text-[#FAF7F0] hover:bg-[#173D34] dark:bg-[#2A6859] dark:hover:bg-[#337B6A]"
+                          >
+                            <Check className="h-3 w-3" />
+                            Confirmar acción
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onCancelAction(msg.id)}
+                            className="rounded-md border border-[#CFC5B4] bg-[#F8F3E8] px-2.5 py-1 text-[11px] font-medium text-[#4C443B] hover:bg-[#ECE4D5] dark:border-[#4A4035] dark:bg-[#241E18] dark:text-[#D5CCC0]"
+                          >
+                            Cancelar
+                          </button>
+                        </div>
+                      ) : (
+                        <p className="pt-0.5 text-[11px] font-semibold text-[#1F4E43] dark:text-[#6EC5AD]">
+                          {msg.pendingConfirmation.status === 'confirmed'
+                            ? '✓ Acción confirmada y aplicada.'
+                            : 'Acción cancelada.'}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })}
+
+        {isThinking && (
+          <div className="inline-flex items-center gap-2 rounded-lg border border-[#DDD4C5] bg-[#FAF7F0] px-3 py-2 text-xs text-[#6B6155] dark:border-[#3A342C] dark:bg-[#27231E] dark:text-[#B8AEA0]">
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-[#1F4E43] dark:text-[#6EC5AD]" />
+            <span>{assistantName} está pensando…</span>
+          </div>
+        )}
+
+        <div ref={endRef} />
+      </div>
+
+      {/* 4. Bottom Zone: Free-text input connected to useAssistant & personaManager */}
+      <form
+        onSubmit={handleFormSubmit}
+        className="border-t border-[#DDD4C5] bg-[#F4EEE2]/70 px-3.5 py-2.5 dark:border-[#332D27] dark:bg-[#1B1815]"
+      >
+        <div className="flex items-end gap-2">
+          <textarea
+            ref={textareaRef}
+            rows={2}
+            value={inputValue}
+            disabled={isSleeping || isThinking}
+            onChange={(e) => setInputValue(e.target.value)}
+            onKeyDown={handleTextareaKeyDown}
+            placeholder={
+              isSleeping
+                ? 'Conecta un proveedor en Ajustes para escribir consultas…'
+                : isPersonal
+                  ? `Escribe a ${assistantName}… (Enter envía · Shift+Enter nueva línea)`
+                  : 'Escribe tu consulta o instrucción… (Enter envía · Shift+Enter nueva línea)'
+            }
+            aria-label="Consulta al asistente IA"
+            data-testid="assistant-cloud-input"
+            className="book-paper max-h-28 min-h-[42px] flex-1 resize-none rounded-lg border border-[#D4CBB9] px-3 py-2 text-xs text-[#1E1B18] placeholder:text-[#8E8375] focus:border-[#1F4E43] focus:outline-none focus:ring-2 focus:ring-[#1F4E43]/20 disabled:cursor-not-allowed disabled:opacity-60 dark:border-[#3B342C] dark:text-[#EDE8DF] dark:placeholder:text-[#7E7569] dark:focus:border-[#5AB39C]"
+          />
+          <button
+            type="submit"
+            disabled={isSleeping || isThinking || !inputValue.trim()}
+            aria-label="Enviar mensaje"
+            data-testid="assistant-cloud-send"
+            className="inline-flex h-[42px] w-[42px] shrink-0 items-center justify-center rounded-lg bg-[#1F4E43] text-[#FAF7F0] transition-colors hover:bg-[#173D34] disabled:cursor-not-allowed disabled:opacity-50 dark:bg-[#2A6859] dark:hover:bg-[#337B6A]"
+          >
+            {isThinking ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <Send className="h-4 w-4" />
+            )}
+          </button>
+        </div>
+        {isSleeping && (
+          <p className="mt-1.5 text-[11px] text-[#756A5C] dark:text-[#968D80]">
+            Conecta un proveedor de IA en{' '}
+            <button
+              type="button"
+              onClick={onOpenAiSettings}
+              className="font-semibold text-[#1F4E43] underline hover:no-underline dark:text-[#6EC5AD]"
+            >
+              Ajustes → Asistente IA y Modos
+            </button>{' '}
+            para despertar a {assistantName}.
+          </p>
+        )}
+      </form>
+
+      {/* Speech-bubble pointer tail pointing down toward the worm mascot */}
+      {mascotVisible && (
+        <span
+          aria-hidden="true"
+          className={`pointer-events-none absolute -bottom-2 right-11 h-4 w-4 rotate-45 border-r border-b bg-[#F4EEE2] dark:bg-[#1B1815] ${
+            isPersonal
+              ? 'border-indigo-300/80 dark:border-indigo-700/60'
+              : 'border-[#CFC5B4] dark:border-[#3D362E]'
+          }`}
+        />
+      )}
+    </section>
+  );
+}

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Bot,
   Download,
   FilePlus2,
   FolderOpen,
@@ -16,8 +17,11 @@ import {
   Settings,
   Sun,
   Upload,
+  Wand2,
   X,
 } from 'lucide-react';
+import { AssistantCloud } from './components/AssistantCloud.tsx';
+import { AssistantMascot } from './components/AssistantMascot.tsx';
 import { BookTable } from './components/BookTable.tsx';
 import { CollectionView } from './components/CollectionView.tsx';
 import { CoverPicker } from './components/CoverPicker.tsx';
@@ -25,6 +29,7 @@ import { ExportModal } from './components/ExportModal.tsx';
 import { MissingBooksPanel } from './components/MissingBooksPanel.tsx';
 import { SettingsModal, type SettingsModalTab } from './components/SettingsModal.tsx';
 import { UpdateModal } from './components/UpdateModal.tsx';
+import { useAssistant } from './hooks/useAssistant.ts';
 import { readBrowserEpubFiles } from './lib/browserEpubReader.ts';
 import {
   acceptAllProposalsForBook,
@@ -48,6 +53,7 @@ import {
   type BookBlock,
 } from './lib/seriesGrouping.ts';
 import type {
+  AiAppliedToolAction,
   AppSettings,
   AppUpdateState,
   AvailabilityMatch,
@@ -274,6 +280,7 @@ export default function App() {
   const [notice, setNotice] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [isNormalizing, setIsNormalizing] = useState(false);
+  const [isOptimizing, setIsOptimizing] = useState(false);
   const [isDragActive, setIsDragActive] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
 
@@ -293,6 +300,8 @@ export default function App() {
   const [isSessionHydrated, setIsSessionHydrated] = useState(false);
 
   const dragCounterRef = useRef(0);
+  const assistantOpenRef = useRef(false);
+  const triggerExportSuccessRef = useRef<(() => void) | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const booksRef = useRef<EpubBook[]>(books);
@@ -1098,6 +1107,7 @@ export default function App() {
     if (coverPickerBookId || isSettingsOpen || exportItems || activeMissingBlock) return;
 
     const onDragEnter = (event: DragEvent) => {
+      if (assistantOpenRef.current) return;
       if (!event.dataTransfer?.types?.includes('Files')) return;
       event.preventDefault();
       dragCounterRef.current += 1;
@@ -1105,12 +1115,14 @@ export default function App() {
     };
 
     const onDragOver = (event: DragEvent) => {
+      if (assistantOpenRef.current) return;
       if (!event.dataTransfer?.types?.includes('Files')) return;
       event.preventDefault();
       event.dataTransfer.dropEffect = 'copy';
     };
 
     const onDragLeave = (event: DragEvent) => {
+      if (assistantOpenRef.current) return;
       if (!event.dataTransfer?.types?.includes('Files')) return;
       event.preventDefault();
       dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
@@ -1120,6 +1132,7 @@ export default function App() {
     };
 
     const onDrop = (event: DragEvent) => {
+      if (assistantOpenRef.current) return;
       if (!event.dataTransfer?.types?.includes('Files')) return;
       event.preventDefault();
       dragCounterRef.current = 0;
@@ -1491,8 +1504,9 @@ export default function App() {
         });
       }
 
-      // Refresh persistent "Mi colección" history immediately after export
+      // Refresh persistent "Mi colección" history immediately after export & celebrate for 3s
       if (summary.succeeded > 0) {
+        triggerExportSuccessRef.current?.();
         const refreshedHistory = await window.epubPrep.listCollectionHistory();
         setCollectionRecords(refreshedHistory);
       }
@@ -1576,6 +1590,185 @@ export default function App() {
     }
     return groups.size;
   }, [duplicatesById]);
+
+  const handleAutoOptimize = useCallback(
+    async (scope: 'all' | 'series', seriesName?: string) => {
+      if (booksRef.current.length === 0 || isOptimizing) return;
+      setIsOptimizing(true);
+      try {
+        if (window.epubPrep) {
+          const result = await window.epubPrep.autoOptimizeBooks({
+            books: booksRef.current,
+            draftsById: draftsRef.current,
+            proposalsById: proposalsRef.current,
+            scope,
+            seriesName,
+            useAiIfConfigured: true,
+          });
+          if (result.orderedBookIds.length > 0) {
+            const byId = new Map(booksRef.current.map((b) => [b.id, b]));
+            const reordered = result.orderedBookIds
+              .map((id) => byId.get(id))
+              .filter((b): b is EpubBook => Boolean(b));
+            for (const b of booksRef.current) {
+              if (!result.orderedBookIds.includes(b.id)) reordered.push(b);
+            }
+            setBooks(reordered);
+          }
+          setDraftsById(result.updatedDraftsById);
+          setNotice(result.summary);
+        } else {
+          const organized = autoOrganizeBooksAndDrafts(
+            booksRef.current,
+            draftsRef.current,
+            proposalsRef.current,
+            blockSortModesRef.current
+          );
+          setBooks(organized.orderedBooks);
+          setDraftsById(organized.draftsById);
+          setNotice(
+            scope === 'series' && seriesName
+              ? `Bloque «${seriesName}» reorganizado localmente (la evaluación completa de portadas HD y respaldo IA se ejecuta en Electron).`
+              : 'Lista reorganizada localmente por sagas (la evaluación completa de portadas HD y respaldo IA se ejecuta en Electron).'
+          );
+        }
+      } catch (error) {
+        setNotice(
+          error instanceof Error
+            ? `No se pudo auto-optimizar: ${error.message}`
+            : 'No se pudo completar la auto-optimización.'
+        );
+      } finally {
+        setIsOptimizing(false);
+      }
+    },
+    [isOptimizing]
+  );
+
+  const handleApplyAssistantActions = useCallback((actions: AiAppliedToolAction[]) => {
+    let appliedCount = 0;
+    let lastSummary = '';
+
+    for (const action of actions) {
+      if (action.orderedBookIds && action.orderedBookIds.length > 0) {
+        setBooks((prev) => {
+          const byId = new Map(prev.map((b) => [b.id, b]));
+          const next = action.orderedBookIds!
+            .map((id) => byId.get(id))
+            .filter((b): b is EpubBook => Boolean(b));
+          for (const b of prev) {
+            if (!action.orderedBookIds!.includes(b.id)) next.push(b);
+          }
+          return next;
+        });
+      }
+
+      if (action.updatedDraftsById) {
+        setDraftsById(action.updatedDraftsById);
+        appliedCount += 1;
+        lastSummary = action.summary;
+      }
+
+      if (action.metadataUpdates && action.metadataUpdates.length > 0) {
+        setDraftsById((prev) => {
+          const next = { ...prev };
+          for (const upd of action.metadataUpdates!) {
+            const current = next[upd.bookId];
+            if (!current) continue;
+            next[upd.bookId] = {
+              ...current,
+              ...(typeof upd.title === 'string' ? { title: upd.title } : {}),
+              ...(typeof upd.author === 'string' ? { author: upd.author } : {}),
+              ...(typeof upd.series === 'string' ? { series: upd.series } : {}),
+              ...(typeof upd.seriesIndex === 'string' ? { seriesIndex: upd.seriesIndex } : {}),
+            };
+          }
+          return next;
+        });
+        appliedCount += 1;
+        lastSummary = action.summary;
+      }
+
+      if (action.coverSelections && action.coverSelections.length > 0) {
+        setDraftsById((prev) => {
+          const next = { ...prev };
+          for (const item of action.coverSelections!) {
+            const current = next[item.bookId];
+            if (!current) continue;
+            next[item.bookId] = applySelectedCover(current, item.cover);
+          }
+          return next;
+        });
+        appliedCount += 1;
+        lastSummary = action.summary;
+      }
+    }
+
+    if (appliedCount > 0 && lastSummary) {
+      setNotice(`Asistente IA: ${lastSummary}`);
+    }
+  }, []);
+
+  const handleConfirmDiscardDuplicates = useCallback((discardBookIds: string[]) => {
+    const discardSet = new Set(discardBookIds);
+    setBooks((prev) => prev.filter((b) => !discardSet.has(b.id)));
+    setDraftsById((prev) => {
+      const next = { ...prev };
+      for (const id of discardSet) delete next[id];
+      return next;
+    });
+    setProposalsById((prev) => {
+      const next = { ...prev };
+      for (const id of discardSet) delete next[id];
+      return next;
+    });
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      for (const id of discardSet) next.delete(id);
+      return next;
+    });
+    setNotice(
+      discardBookIds.length === 1
+        ? 'Se descartó 1 libro duplicado de la sesión actual (el archivo original en disco no se borró).'
+        : `Se descartaron ${discardBookIds.length} libros duplicados de la sesión actual (los archivos originales en disco no se borraron).`
+    );
+  }, []);
+
+  const handleConfirmPrepareNasExport = useCallback((bookIds: string[]) => {
+    const idSet = new Set(bookIds);
+    const reqs: ExportBookRequest[] = booksRef.current
+      .filter((b) => idSet.has(b.id))
+      .map((book) => {
+        const draft = draftsRef.current[book.id];
+        return draft ? { book, draft } : null;
+      })
+      .filter((item): item is ExportBookRequest => item !== null);
+
+    if (reqs.length === 0) {
+      setNotice('No se encontraron libros válidos en la sesión para abrir la exportación al NAS.');
+      return;
+    }
+
+    setExportProgressById({});
+    setExportSummary(null);
+    setExportItems(reqs);
+  }, []);
+
+  const assistant = useAssistant({
+    books,
+    draftsById,
+    proposalsById,
+    blockSortModes,
+    duplicatesById,
+    missingCountsByBlockId,
+    defaultDestinationPath: settings.nasIngestPath,
+    onApplyToolActions: handleApplyAssistantActions,
+    onConfirmDiscardDuplicates: handleConfirmDiscardDuplicates,
+    onConfirmPrepareNasExport: handleConfirmPrepareNasExport,
+  });
+
+  assistantOpenRef.current = assistant.isOpen;
+  triggerExportSuccessRef.current = assistant.triggerExportSuccess;
 
   const filteredBooks = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -1795,8 +1988,8 @@ export default function App() {
         </div>
       </header>
 
-      {/* Main Content */}
-      <main className="mx-auto max-w-[1440px] space-y-5 px-6 py-6">
+      {/* Main Content — generous bottom clearance so the fixed mascot never covers rows or buttons */}
+      <main className="mx-auto max-w-[1440px] space-y-5 px-6 pt-6 pb-36">
         {notice && (
           <div
             role="status"
@@ -1904,6 +2097,15 @@ export default function App() {
                   Escanear Descargas
                 </button>
               )}
+
+              <button
+                type="button"
+                onClick={() => assistant.setIsOpen((prev) => !prev)}
+                className="inline-flex items-center gap-2 rounded-lg border border-[#CFC5B4] bg-[#F6F1E7] px-4 py-2.5 text-sm font-medium text-[#2E2924] transition-colors hover:bg-[#ECE4D5] dark:border-[#3E372F] dark:bg-[#27231E] dark:text-[#E5DFD3] dark:hover:bg-[#322D27] whitespace-nowrap"
+              >
+                <Bot className="h-4 w-4 text-[#1F4E43] dark:text-[#6EC5AD]" />
+                Asistente IA
+              </button>
             </div>
 
             <p className="mt-8 text-xs text-[#756A5C] dark:text-[#968D80]">
@@ -1956,7 +2158,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => void handleNormalizeBooks()}
-                  disabled={isNormalizing || isExporting || books.length === 0}
+                  disabled={isNormalizing || isOptimizing || isExporting || books.length === 0}
                   className="inline-flex items-center gap-2 rounded-lg border border-[#1F4E43] bg-[#EAF2EF] px-3.5 py-2 text-xs font-medium text-[#1F4E43] transition-colors hover:bg-[#DCEAE4] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1F4E43] disabled:opacity-60 dark:border-[#4E9A84] dark:bg-[#1A2D28] dark:text-[#6EC5AD] dark:hover:bg-[#223B34] whitespace-nowrap shrink-0"
                 >
                   {isNormalizing ? (
@@ -1969,8 +2171,43 @@ export default function App() {
 
                 <button
                   type="button"
+                  onClick={() => void handleAutoOptimize('all')}
+                  disabled={isOptimizing || isNormalizing || isExporting || books.length === 0}
+                  title="Ordenar sagas sin inventar orden alfabético, limpiar mayúsculas en español y elegir las mejores portadas HD"
+                  className="inline-flex items-center gap-2 rounded-lg border border-[#CFC5B4] bg-[#F6F1E7] px-3.5 py-2 text-xs font-medium text-[#2E2924] transition-colors hover:bg-[#ECE4D5] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1F4E43] disabled:opacity-60 dark:border-[#3E372F] dark:bg-[#27231E] dark:text-[#E5DFD3] dark:hover:bg-[#322D27] whitespace-nowrap shrink-0"
+                >
+                  {isOptimizing ? (
+                    <Loader2 className="h-4 w-4 animate-spin text-[#1F4E43] dark:text-[#6EC5AD]" />
+                  ) : (
+                    <Wand2 className="h-4 w-4 text-[#1F4E43] dark:text-[#6EC5AD]" />
+                  )}
+                  {isOptimizing ? 'Optimizando…' : 'Auto-ordenar y mejores portadas'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => assistant.setIsOpen((prev) => !prev)}
+                  disabled={isExporting}
+                  title={
+                    assistant.mode === 'librarian'
+                      ? 'Abrir Bibliotecario IA y sugerencias proactivas'
+                      : `Abrir ${assistant.aiSettings.assistantName} (modo Asistente Personal)`
+                  }
+                  className="inline-flex items-center gap-2 rounded-lg border border-[#CFC5B4] bg-[#F6F1E7] px-3.5 py-2 text-xs font-medium text-[#2E2924] transition-colors hover:bg-[#ECE4D5] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1F4E43] disabled:opacity-60 dark:border-[#3E372F] dark:bg-[#27231E] dark:text-[#E5DFD3] dark:hover:bg-[#322D27] whitespace-nowrap shrink-0 tabular-nums"
+                >
+                  <Bot className="h-4 w-4 text-[#1F4E43] dark:text-[#6EC5AD]" />
+                  <span>Asistente IA</span>
+                  {assistant.proactiveSuggestions.length > 0 && (
+                    <span className="rounded bg-[#9A5B13] px-1.5 py-0.5 text-[10px] font-semibold leading-none text-[#FAF7F0] dark:bg-[#B06C1E]">
+                      {assistant.proactiveSuggestions.length}
+                    </span>
+                  )}
+                </button>
+
+                <button
+                  type="button"
                   onClick={handleOpenExportModal}
-                  disabled={isNormalizing || isExporting || exportTargetBooks.list.length === 0}
+                  disabled={isNormalizing || isOptimizing || isExporting || exportTargetBooks.list.length === 0}
                   className="inline-flex items-center gap-2 rounded-lg bg-[#1F4E43] px-3.5 py-2 text-xs font-medium text-[#FAF7F0] transition-colors hover:bg-[#173D34] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1F4E43] disabled:opacity-50 dark:bg-[#2A6859] dark:text-[#F6F2EA] dark:hover:bg-[#337B6A] whitespace-nowrap shrink-0 tabular-nums"
                 >
                   <HardDriveUpload className="h-4 w-4" />
@@ -2040,6 +2277,7 @@ export default function App() {
               canonicalSeries={canonicalSeries}
               isLoading={isLoading}
               isNormalizing={isNormalizing}
+              isOptimizing={isOptimizing}
               viewMode={viewMode}
               blockSortModes={blockSortModes}
               duplicatesById={duplicatesById}
@@ -2052,6 +2290,7 @@ export default function App() {
               onRenumberBlock={handleRenumberBlock}
               onUnifyBlockSeries={handleUnifyBlockSeries}
               onOpenMissingBooks={handleOpenMissingBooks}
+              onAutoOptimizeBlock={(seriesName) => void handleAutoOptimize('series', seriesName)}
               onClearSelection={handleClearSelection}
               onUpdateField={handleUpdateField}
               onAcceptSuggestion={handleAcceptSuggestion}
@@ -2111,6 +2350,8 @@ export default function App() {
           canonicalAuthors={canonicalAuthors}
           canonicalSeries={canonicalSeries}
           searchSources={searchSources}
+          aiSettings={assistant.aiSettings}
+          mascotPrefs={assistant.mascotPrefs}
           initialTab={settingsInitialTab}
           onSaveSettings={handleSaveSettings}
           onUpsertAuthorAlias={handleUpsertAuthorAlias}
@@ -2119,9 +2360,53 @@ export default function App() {
           onDeleteSeriesAlias={handleDeleteSeriesAlias}
           onUpsertSearchSource={handleUpsertSearchSource}
           onDeleteSearchSource={handleDeleteSearchSource}
+          onSaveAiSettings={assistant.saveAiSettings}
+          onTestAiConnection={assistant.testConnection}
+          onSaveMascotPrefs={assistant.saveMascotPrefs}
+          onPickMascotOverride={assistant.pickMascotOverride}
+          onResetMascotOverrides={assistant.resetMascotOverrides}
           onClose={() => setIsSettingsOpen(false)}
         />
       )}
+
+      {/* Prompt 5: Floating Context Cloud & Animated Worm Mascot */}
+      <AssistantCloud
+        isOpen={assistant.isOpen}
+        mode={assistant.mode}
+        mascotState={assistant.mascotState}
+        mascotVisible={assistant.mascotPrefs.visible}
+        mascotSize={assistant.mascotPrefs.size}
+        aiSettings={assistant.aiSettings}
+        isConfigured={assistant.isConfigured}
+        messages={assistant.messages}
+        isThinking={assistant.isThinking}
+        lastError={assistant.lastError}
+        proactiveSuggestions={assistant.proactiveSuggestions}
+        onSendMessage={(msg) => void assistant.sendMessage(msg)}
+        onRunAutoOptimize={() => void handleAutoOptimize('all')}
+        onConfirmAction={assistant.confirmPendingAction}
+        onCancelAction={assistant.cancelPendingAction}
+        onDismissError={assistant.dismissError}
+        onResetChat={() => void assistant.resetChat()}
+        onOpenAiSettings={() => {
+          assistant.setIsOpen(false);
+          setSettingsInitialTab('ai');
+          setIsSettingsOpen(true);
+        }}
+        onClose={() => assistant.setIsOpen(false)}
+      />
+
+      <AssistantMascot
+        state={assistant.mascotState}
+        assistantName={assistant.aiSettings.assistantName}
+        visible={assistant.mascotPrefs.visible}
+        backgroundMode={assistant.mascotPrefs.backgroundMode}
+        size={assistant.mascotPrefs.size}
+        customOverrides={assistant.mascotPrefs.customOverrides}
+        isCloudOpen={assistant.isOpen}
+        proactiveCount={assistant.proactiveSuggestions.length}
+        onToggleCloud={() => assistant.setIsOpen((prev) => !prev)}
+      />
 
       {/* Step 4: Batch Export & NAS Transfer Modal */}
       {exportItems && (

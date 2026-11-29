@@ -1,18 +1,40 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
+  Bot,
   CheckCircle2,
   FolderOpen,
+  KeyRound,
+  Loader2,
+  Lock,
   Plus,
+  RotateCcw,
   Save,
+  Sparkles,
   Trash2,
+  Upload,
   X,
+  Zap,
 } from 'lucide-react';
+import {
+  MASCOT_SIZE_PX,
+  MASCOT_STATE_CATALOG,
+  resolveMascotAsset,
+} from '../lib/mascotState.ts';
 import { formatRenamePreview } from '../lib/reviewHelpers.ts';
 import type {
+  AiConnectionTestResult,
+  AiProviderType,
+  AiSettingsUpdateInput,
+  AiSettingsView,
   AppSettings,
   CanonicalAlias,
   DirectoryAccessResult,
+  MascotBackgroundMode,
+  MascotPreferences,
+  MascotPreferencesUpdateInput,
+  MascotSize,
+  MascotState,
   SearchSourceCategory,
   SearchSourceConfig,
   SearchSourceEngine,
@@ -20,13 +42,15 @@ import type {
   TransferMode,
 } from '../types/epub.ts';
 
-export type SettingsModalTab = 'paths' | 'dictionary' | 'sources';
+export type SettingsModalTab = 'paths' | 'dictionary' | 'sources' | 'ai' | 'mascot';
 
 interface SettingsModalProps {
   settings: AppSettings;
   canonicalAuthors: CanonicalAlias[];
   canonicalSeries: CanonicalAlias[];
   searchSources: SearchSourceConfig[];
+  aiSettings: AiSettingsView;
+  mascotPrefs: MascotPreferences;
   initialTab?: SettingsModalTab;
   onSaveSettings: (partial: Partial<AppSettings>) => Promise<AppSettings>;
   onUpsertAuthorAlias: (variant: string, canonical: string) => Promise<void>;
@@ -35,6 +59,11 @@ interface SettingsModalProps {
   onDeleteSeriesAlias: (id: number) => Promise<void>;
   onUpsertSearchSource: (source: Omit<SearchSourceConfig, 'updatedAt'>) => Promise<void>;
   onDeleteSearchSource: (id: string) => Promise<void>;
+  onSaveAiSettings: (input: AiSettingsUpdateInput) => Promise<AiSettingsView>;
+  onTestAiConnection: (override?: AiSettingsUpdateInput) => Promise<AiConnectionTestResult>;
+  onSaveMascotPrefs: (partial: MascotPreferencesUpdateInput) => Promise<MascotPreferences>;
+  onPickMascotOverride: (state: MascotState) => Promise<MascotPreferences | null>;
+  onResetMascotOverrides: (state?: MascotState) => Promise<MascotPreferences>;
   onClose: () => void;
 }
 
@@ -48,11 +77,35 @@ const RENAME_TOKENS = [
   '{title}',
 ];
 
+const PROVIDER_DEFAULTS: Record<AiProviderType, { baseUrl: string; model: string }> = {
+  openai_compatible: {
+    baseUrl: 'https://opencode.ai/zen/v1',
+    model: 'gpt-4o-mini',
+  },
+  gemini: {
+    baseUrl: 'https://generativelanguage.googleapis.com',
+    model: 'gemini-2.5-flash',
+  },
+  anthropic: {
+    baseUrl: 'https://api.anthropic.com/v1',
+    model: 'claude-3-5-sonnet-latest',
+  },
+};
+
+const OPENAI_COMPAT_PRESETS: Array<{ label: string; baseUrl: string; model: string }> = [
+  { label: 'OpenCode Zen', baseUrl: 'https://opencode.ai/zen/v1', model: 'gpt-4o-mini' },
+  { label: 'Ollama local', baseUrl: 'http://localhost:11434/v1', model: 'llama3.1' },
+  { label: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1', model: 'openai/gpt-4o-mini' },
+  { label: 'OpenAI', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
+];
+
 export function SettingsModal({
   settings,
   canonicalAuthors,
   canonicalSeries,
   searchSources,
+  aiSettings,
+  mascotPrefs,
   initialTab = 'paths',
   onSaveSettings,
   onUpsertAuthorAlias,
@@ -61,10 +114,17 @@ export function SettingsModal({
   onDeleteSeriesAlias,
   onUpsertSearchSource,
   onDeleteSearchSource,
+  onSaveAiSettings,
+  onTestAiConnection,
+  onSaveMascotPrefs,
+  onPickMascotOverride,
+  onResetMascotOverrides,
   onClose,
 }: SettingsModalProps) {
   const [activeTab, setActiveTab] = useState<SettingsModalTab>(initialTab);
   const [dictTab, setDictTab] = useState<DictTab>('authors');
+  const [mascotError, setMascotError] = useState<string | null>(null);
+  const [busyMascotState, setBusyMascotState] = useState<MascotState | 'all' | null>(null);
 
   const [nasIngestPath, setNasIngestPath] = useState(settings.nasIngestPath);
   const [backupDir, setBackupDir] = useState(settings.backupDir);
@@ -96,6 +156,33 @@ export function SettingsModal({
   const [newSrcTemplate, setNewSrcTemplate] = useState('');
   const [newSrcOpenMode, setNewSrcOpenMode] = useState<SourceOpenMode>('external');
   const [sourceError, setSourceError] = useState<string | null>(null);
+
+  // AI provider & persona mode state (secrets never prefilled from main)
+  const [aiProvider, setAiProvider] = useState<AiProviderType>(aiSettings.provider);
+  const [aiBaseUrl, setAiBaseUrl] = useState(aiSettings.baseUrl);
+  const [aiModel, setAiModel] = useState(aiSettings.model);
+  const [aiApiKeyInput, setAiApiKeyInput] = useState('');
+  const [clearAiApiKey, setClearAiApiKey] = useState(false);
+  const [assistantName, setAssistantName] = useState(aiSettings.assistantName);
+  const [wakePhraseInput, setWakePhraseInput] = useState('');
+  const [clearWakePhrase, setClearWakePhrase] = useState(false);
+  const [returnLibraryPhrase, setReturnLibraryPhrase] = useState(aiSettings.returnLibraryPhrase);
+  const [proactiveSuggestionsEnabled, setProactiveSuggestionsEnabled] = useState(
+    aiSettings.proactiveSuggestionsEnabled
+  );
+  const [isTestingAi, setIsTestingAi] = useState(false);
+  const [aiTestResult, setAiTestResult] = useState<AiConnectionTestResult | null>(null);
+  const [isSavingAi, setIsSavingAi] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setAiProvider(aiSettings.provider);
+    setAiBaseUrl(aiSettings.baseUrl);
+    setAiModel(aiSettings.model);
+    setAssistantName(aiSettings.assistantName);
+    setReturnLibraryPhrase(aiSettings.returnLibraryPhrase);
+    setProactiveSuggestionsEnabled(aiSettings.proactiveSuggestionsEnabled);
+  }, [aiSettings]);
 
   useEffect(() => {
     const map: Record<string, SearchSourceConfig> = {};
@@ -285,6 +372,81 @@ export function SettingsModal({
     onUpsertSearchSource,
   ]);
 
+  const handleAiProviderChange = useCallback((nextProvider: AiProviderType) => {
+    setAiProvider(nextProvider);
+    setAiBaseUrl(PROVIDER_DEFAULTS[nextProvider].baseUrl);
+    setAiModel(PROVIDER_DEFAULTS[nextProvider].model);
+    setAiTestResult(null);
+    setAiError(null);
+  }, []);
+
+  const buildAiUpdatePayload = useCallback((): AiSettingsUpdateInput => {
+    const payload: AiSettingsUpdateInput = {
+      provider: aiProvider,
+      baseUrl: aiBaseUrl.trim(),
+      model: aiModel.trim(),
+      assistantName: assistantName.trim() || 'Nova',
+      returnLibraryPhrase: returnLibraryPhrase.trim() || 'vuelve a la biblioteca',
+      proactiveSuggestionsEnabled,
+    };
+    if (clearAiApiKey) {
+      payload.clearApiKey = true;
+    } else if (aiApiKeyInput.trim()) {
+      payload.apiKey = aiApiKeyInput.trim();
+    }
+    if (clearWakePhrase) {
+      payload.clearWakeAssistantPhrase = true;
+    } else if (wakePhraseInput.trim()) {
+      payload.wakeAssistantPhrase = wakePhraseInput.trim();
+    }
+    return payload;
+  }, [
+    aiApiKeyInput,
+    aiBaseUrl,
+    aiModel,
+    aiProvider,
+    assistantName,
+    clearAiApiKey,
+    clearWakePhrase,
+    proactiveSuggestionsEnabled,
+    returnLibraryPhrase,
+    wakePhraseInput,
+  ]);
+
+  const handleTestAiConnection = useCallback(async () => {
+    setIsTestingAi(true);
+    setAiTestResult(null);
+    setAiError(null);
+    try {
+      const result = await onTestAiConnection(buildAiUpdatePayload());
+      setAiTestResult(result);
+    } catch (error) {
+      setAiError(error instanceof Error ? error.message : 'Error al probar la conexión IA.');
+    } finally {
+      setIsTestingAi(false);
+    }
+  }, [buildAiUpdatePayload, onTestAiConnection]);
+
+  const handleSaveAiConfig = useCallback(async () => {
+    setIsSavingAi(true);
+    setAiError(null);
+    setSaveMessage(null);
+    try {
+      await onSaveAiSettings(buildAiUpdatePayload());
+      setAiApiKeyInput('');
+      setClearAiApiKey(false);
+      setWakePhraseInput('');
+      setClearWakePhrase(false);
+      setSaveMessage('Configuración del Asistente IA guardada y cifrada localmente.');
+    } catch (error) {
+      setAiError(
+        error instanceof Error ? error.message : 'No se pudo guardar la configuración de IA.'
+      );
+    } finally {
+      setIsSavingAi(false);
+    }
+  }, [buildAiUpdatePayload, onSaveAiSettings]);
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-[#14110E]/70 p-4 backdrop-blur-[2px]"
@@ -321,7 +483,7 @@ export function SettingsModal({
         </div>
 
         {/* Section tabs */}
-        <div className="flex items-center gap-1 border-b border-[#DDD4C5] bg-[#F2ECE0]/70 px-6 py-2 dark:border-[#332D27] dark:bg-[#1B1815]">
+        <div className="flex flex-wrap items-center gap-1 border-b border-[#DDD4C5] bg-[#F2ECE0]/70 px-6 py-2 dark:border-[#332D27] dark:bg-[#1B1815]">
           <button
             type="button"
             onClick={() => setActiveTab('paths')}
@@ -355,11 +517,35 @@ export function SettingsModal({
           >
             Fuentes de búsqueda ({searchSources.length})
           </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('ai')}
+            className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+              activeTab === 'ai'
+                ? 'bg-[#1F4E43] text-[#FAF7F0] dark:bg-[#2A6859]'
+                : 'text-[#5C5347] hover:bg-[#E7DFD0] dark:text-[#B8AFA2] dark:hover:bg-[#2B2621]'
+            }`}
+          >
+            <Bot className="h-3.5 w-3.5" />
+            Asistente IA y Modos
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('mascot')}
+            className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+              activeTab === 'mascot'
+                ? 'bg-[#1F4E43] text-[#FAF7F0] dark:bg-[#2A6859]'
+                : 'text-[#5C5347] hover:bg-[#E7DFD0] dark:text-[#B8AFA2] dark:hover:bg-[#2B2621]'
+            }`}
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            Mascota
+          </button>
         </div>
 
         {/* Content */}
         <div className="flex-1 overflow-y-auto p-6">
-          {activeTab === 'paths' ? (
+          {activeTab === 'paths' && (
             <div className="space-y-6">
               {/* NAS Ingest Path */}
               <div className="space-y-2">
@@ -589,7 +775,9 @@ export function SettingsModal({
                 </label>
               </div>
             </div>
-          ) : (
+          )}
+
+          {activeTab === 'dictionary' && (
             <div className="space-y-5">
               {/* Sub-switch Authors vs Series */}
               <div className="flex items-center justify-between gap-4">
@@ -916,6 +1104,635 @@ export function SettingsModal({
               </div>
             </div>
           )}
+
+          {activeTab === 'ai' && (
+            <div className="space-y-6">
+              {/* Security notice */}
+              <div className="flex items-start gap-2.5 rounded-lg border border-[#C6D8D2] bg-[#F2F7F5] px-4 py-3 text-xs text-[#1D433A] dark:border-[#2C4F45] dark:bg-[#192824] dark:text-[#CBE7DD]">
+                <Lock className="mt-0.5 h-4 w-4 shrink-0 text-[#1F4E43] dark:text-[#5AB39C]" />
+                <div className="space-y-0.5 leading-relaxed">
+                  <p className="font-semibold">
+                    Guardado solo localmente y cifrado; nunca se sube a GitHub
+                  </p>
+                  <p>
+                    Tu API Key y tu palabra secreta se almacenan cifradas en{' '}
+                    <span className="font-mono">
+                      {aiSettings.encryptionBackend === 'safeStorage'
+                        ? 'Electron safeStorage (OS keychain)'
+                        : 'cifrado local AES-256-GCM en userData'}
+                    </span>{' '}
+                    y jamás se envían al navegador ni aparecen en logs o archivos versionados.
+                  </p>
+                </div>
+              </div>
+
+              {aiError && (
+                <div className="flex items-start gap-2 rounded-lg border border-[#D9B6B1] bg-[#FBF2F0] px-3.5 py-2.5 text-xs text-[#7A2722] dark:border-[#5C2B28] dark:bg-[#2C1817] dark:text-[#F0C2BE]">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span>{aiError}</span>
+                </div>
+              )}
+
+              {/* Provider & Connection Section */}
+              <div className="space-y-4 rounded-lg border border-[#DDD4C5] bg-[#F7F3EA]/70 p-4 dark:border-[#332D27] dark:bg-[#1E1A16]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-xs font-semibold uppercase tracking-wide text-[#5C5347] dark:text-[#B8AFA2]">
+                    Proveedor de IA multiproveedor
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => void handleTestAiConnection()}
+                    disabled={isTestingAi}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[#1F4E43] bg-[#EAF2EF] px-3 py-1.5 text-xs font-medium text-[#1F4E43] transition-colors hover:bg-[#DCEAE4] disabled:opacity-60 dark:border-[#4E9A84] dark:bg-[#1A2D28] dark:text-[#6EC5AD] dark:hover:bg-[#223B34] whitespace-nowrap"
+                  >
+                    {isTestingAi ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Zap className="h-3.5 w-3.5" />
+                    )}
+                    {isTestingAi ? 'Probando…' : 'Probar conexión'}
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  {(
+                    [
+                      {
+                        id: 'openai_compatible' as const,
+                        label: 'Compatible con OpenAI',
+                        hint: 'OpenCode Zen, OpenRouter, Ollama, LM Studio, OpenAI',
+                      },
+                      {
+                        id: 'gemini' as const,
+                        label: 'Google Gemini',
+                        hint: 'SDK oficial @google/genai (gemini-2.5-flash)',
+                      },
+                      {
+                        id: 'anthropic' as const,
+                        label: 'Anthropic (Claude)',
+                        hint: 'Claude Sonnet / Haiku con tool calling nativo',
+                      },
+                    ] as const
+                  ).map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => handleAiProviderChange(item.id)}
+                      className={`rounded-lg border p-3 text-left transition-colors ${
+                        aiProvider === item.id
+                          ? 'border-[#1F4E43] bg-[#EAF2EF] dark:border-[#5AB39C] dark:bg-[#1A2D28]'
+                          : 'border-[#D4CBB9] bg-[#FAF7F0] hover:bg-[#F2ECE0] dark:border-[#3A342C] dark:bg-[#24201B] dark:hover:bg-[#2D2822]'
+                      }`}
+                    >
+                      <p className="text-xs font-semibold text-[#1E1B18] dark:text-[#F0EBE1]">
+                        {item.label}
+                      </p>
+                      <p className="mt-1 text-[11px] leading-snug text-[#6B6155] dark:text-[#A39A8C]">
+                        {item.hint}
+                      </p>
+                    </button>
+                  ))}
+                </div>
+
+                {aiProvider === 'openai_compatible' && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] text-[#6B6155] dark:text-[#A39A8C]">
+                      Atajos rápidos:
+                    </span>
+                    {OPENAI_COMPAT_PRESETS.map((preset) => (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={() => {
+                          setAiBaseUrl(preset.baseUrl);
+                          setAiModel(preset.model);
+                          setAiTestResult(null);
+                        }}
+                        className="rounded border border-[#CFC5B4] bg-[#F6F1E7] px-2 py-0.5 text-[11px] font-medium text-[#2E2924] transition-colors hover:bg-[#ECE4D5] dark:border-[#3E372F] dark:bg-[#27231E] dark:text-[#E5DFD3] dark:hover:bg-[#322D27]"
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="ai-base-url-input"
+                      className="block text-xs font-medium text-[#2E2924] dark:text-[#E5DFD3]"
+                    >
+                      Base URL
+                    </label>
+                    <input
+                      id="ai-base-url-input"
+                      type="text"
+                      value={aiBaseUrl}
+                      onChange={(e) => {
+                        setAiBaseUrl(e.target.value);
+                        setAiTestResult(null);
+                      }}
+                      placeholder={PROVIDER_DEFAULTS[aiProvider].baseUrl}
+                      className="book-paper w-full rounded-lg border border-[#D4CBB9] px-3 py-2 font-mono text-xs text-[#1E1B18] focus:border-[#1F4E43] focus:outline-none focus:ring-2 focus:ring-[#1F4E43]/20 dark:border-[#3B342C] dark:text-[#EDE8DF] dark:focus:border-[#5AB39C]"
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="ai-model-input"
+                      className="block text-xs font-medium text-[#2E2924] dark:text-[#E5DFD3]"
+                    >
+                      Modelo (editable)
+                    </label>
+                    <input
+                      id="ai-model-input"
+                      type="text"
+                      value={aiModel}
+                      onChange={(e) => {
+                        setAiModel(e.target.value);
+                        setAiTestResult(null);
+                      }}
+                      placeholder={PROVIDER_DEFAULTS[aiProvider].model}
+                      className="book-paper w-full rounded-lg border border-[#D4CBB9] px-3 py-2 font-mono text-xs text-[#1E1B18] focus:border-[#1F4E43] focus:outline-none focus:ring-2 focus:ring-[#1F4E43]/20 dark:border-[#3B342C] dark:text-[#EDE8DF] dark:focus:border-[#5AB39C]"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="ai-apikey-input"
+                      className="inline-flex items-center gap-1.5 text-xs font-medium text-[#2E2924] dark:text-[#E5DFD3]"
+                    >
+                      <KeyRound className="h-3.5 w-3.5 text-[#6B6155] dark:text-[#A39A8C]" />
+                      API Key{' '}
+                      <span className="font-normal text-[#756A5C] dark:text-[#968D80]">
+                        (opcional en Ollama / LM Studio local)
+                      </span>
+                    </label>
+                    {aiSettings.hasApiKey && !clearAiApiKey && (
+                      <div className="flex items-center gap-2 text-[11px]">
+                        <span className="font-medium text-[#1F4E43] dark:text-[#5AB39C]">
+                          Clave cifrada guardada
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setClearAiApiKey(true);
+                            setAiApiKeyInput('');
+                          }}
+                          className="text-[#8E2A2A] hover:underline dark:text-red-400"
+                        >
+                          Borrar clave
+                        </button>
+                      </div>
+                    )}
+                    {clearAiApiKey && (
+                      <button
+                        type="button"
+                        onClick={() => setClearAiApiKey(false)}
+                        className="text-[11px] text-[#9A5B13] hover:underline dark:text-[#E7A857]"
+                      >
+                        Se eliminará al guardar (deshacer)
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    id="ai-apikey-input"
+                    type="password"
+                    autoComplete="off"
+                    value={aiApiKeyInput}
+                    onChange={(e) => {
+                      setAiApiKeyInput(e.target.value);
+                      if (clearAiApiKey) setClearAiApiKey(false);
+                      setAiTestResult(null);
+                    }}
+                    placeholder={
+                      aiSettings.hasApiKey && !clearAiApiKey
+                        ? '•••••••••••••••• (deja vacío para conservar la clave cifrada)'
+                        : 'Pega aquí tu API Key — se guarda solo cifrada en este equipo'
+                    }
+                    className="book-paper w-full rounded-lg border border-[#D4CBB9] px-3 py-2 font-mono text-xs text-[#1E1B18] focus:border-[#1F4E43] focus:outline-none focus:ring-2 focus:ring-[#1F4E43]/20 dark:border-[#3B342C] dark:text-[#EDE8DF] dark:focus:border-[#5AB39C]"
+                  />
+                </div>
+
+                {aiTestResult && (
+                  <div
+                    className={`flex items-start gap-2 rounded-md border px-3 py-2 text-xs ${
+                      aiTestResult.ok
+                        ? 'border-[#C6D8D2] bg-[#F2F7F5] text-[#1D433A] dark:border-[#2C4F45] dark:bg-[#192824] dark:text-[#CBE7DD]'
+                        : 'border-[#D9B6B1] bg-[#FBF2F0] text-[#7A2722] dark:border-[#5C2B28] dark:bg-[#2C1817] dark:text-[#F0C2BE]'
+                    }`}
+                  >
+                    {aiTestResult.ok ? (
+                      <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+                    ) : (
+                      <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                    )}
+                    <span>
+                      {aiTestResult.message}
+                      {aiTestResult.latencyMs > 0 ? ` (${aiTestResult.latencyMs} ms)` : ''}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              {/* Persona & Secret Wake Phrase Section */}
+              <div className="space-y-4 rounded-lg border border-[#DDD4C5] bg-[#F7F3EA]/70 p-4 dark:border-[#332D27] dark:bg-[#1E1A16]">
+                <div>
+                  <h3 className="text-xs font-semibold uppercase tracking-wide text-[#5C5347] dark:text-[#B8AFA2]">
+                    Modos del asistente y palabra secreta
+                  </h3>
+                  <p className="mt-1 text-xs leading-relaxed text-[#6B6155] dark:text-[#A39A8C]">
+                    Por defecto arranca como <strong>Bibliotecario y Catalogador Profesional</strong>{' '}
+                    con herramientas de EpubPrep. Al escribir tu palabra secreta cambia de inmediato
+                    al modo <strong>Asistente Personal</strong> hasta que indiques la frase de
+                    regreso.
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="ai-assistant-name-input"
+                      className="block text-xs font-medium text-[#2E2924] dark:text-[#E5DFD3]"
+                    >
+                      Nombre del asistente personal
+                    </label>
+                    <input
+                      id="ai-assistant-name-input"
+                      type="text"
+                      value={assistantName}
+                      onChange={(e) => setAssistantName(e.target.value)}
+                      placeholder="Nova"
+                      className="book-paper w-full rounded-lg border border-[#D4CBB9] px-3 py-2 text-xs text-[#1E1B18] focus:border-[#1F4E43] focus:outline-none focus:ring-2 focus:ring-[#1F4E43]/20 dark:border-[#3B342C] dark:text-[#EDE8DF] dark:focus:border-[#5AB39C]"
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="ai-return-phrase-input"
+                      className="block text-xs font-medium text-[#2E2924] dark:text-[#E5DFD3]"
+                    >
+                      Frase para volver a la biblioteca
+                    </label>
+                    <input
+                      id="ai-return-phrase-input"
+                      type="text"
+                      value={returnLibraryPhrase}
+                      onChange={(e) => setReturnLibraryPhrase(e.target.value)}
+                      placeholder="vuelve a la biblioteca"
+                      className="book-paper w-full rounded-lg border border-[#D4CBB9] px-3 py-2 text-xs text-[#1E1B18] focus:border-[#1F4E43] focus:outline-none focus:ring-2 focus:ring-[#1F4E43]/20 dark:border-[#3B342C] dark:text-[#EDE8DF] dark:focus:border-[#5AB39C]"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="ai-wake-phrase-input"
+                      className="block text-xs font-medium text-[#2E2924] dark:text-[#E5DFD3]"
+                    >
+                      Palabra o frase secreta (activa modo Asistente Personal)
+                    </label>
+                    {aiSettings.hasWakeAssistantPhrase && !clearWakePhrase && (
+                      <div className="flex items-center gap-2 text-[11px]">
+                        <span className="font-medium text-[#1F4E43] dark:text-[#5AB39C]">
+                          Palabra secreta cifrada guardada
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setClearWakePhrase(true);
+                            setWakePhraseInput('');
+                          }}
+                          className="text-[#8E2A2A] hover:underline dark:text-red-400"
+                        >
+                          Borrar
+                        </button>
+                      </div>
+                    )}
+                    {clearWakePhrase && (
+                      <button
+                        type="button"
+                        onClick={() => setClearWakePhrase(false)}
+                        className="text-[11px] text-[#9A5B13] hover:underline dark:text-[#E7A857]"
+                      >
+                        Se eliminará al guardar (deshacer)
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    id="ai-wake-phrase-input"
+                    type="password"
+                    autoComplete="off"
+                    value={wakePhraseInput}
+                    onChange={(e) => {
+                      setWakePhraseInput(e.target.value);
+                      if (clearWakePhrase) setClearWakePhrase(false);
+                    }}
+                    placeholder={
+                      aiSettings.hasWakeAssistantPhrase && !clearWakePhrase
+                        ? '•••••••••••• (deja vacío para conservar tu frase secreta actual)'
+                        : 'Define aquí tu palabra o frase secreta (ignora mayúsculas y tildes)'
+                    }
+                    className="book-paper w-full rounded-lg border border-[#D4CBB9] px-3 py-2 text-xs text-[#1E1B18] focus:border-[#1F4E43] focus:outline-none focus:ring-2 focus:ring-[#1F4E43]/20 dark:border-[#3B342C] dark:text-[#EDE8DF] dark:focus:border-[#5AB39C]"
+                  />
+                </div>
+
+                <label className="flex cursor-pointer items-start gap-2.5 pt-1">
+                  <input
+                    type="checkbox"
+                    checked={proactiveSuggestionsEnabled}
+                    onChange={(e) => setProactiveSuggestionsEnabled(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 rounded border-[#B9AE9C] accent-[#1F4E43]"
+                  />
+                  <span className="text-xs leading-relaxed text-[#2E2924] dark:text-[#E5DFD3]">
+                    <span className="font-semibold">Activar sugerencias proactivas</span> — detecta
+                    localmente (sin gastar tokens) portadas bajas con alternativas HD, posibles
+                    duplicados, sagas con orden sin confirmar y tomos faltantes.
+                  </span>
+                </label>
+              </div>
+            </div>
+          )}
+
+          {activeTab === 'mascot' && (
+            <div className="space-y-6">
+              {mascotError && (
+                <div className="flex items-start gap-2 rounded-lg border border-[#D9B6B1] bg-[#FBF2F0] px-3.5 py-2.5 text-xs text-[#7A2722] dark:border-[#5C2B28] dark:bg-[#2C1817] dark:text-[#F0C2BE]">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span>{mascotError}</span>
+                </div>
+              )}
+
+              {/* Appearance controls */}
+              <div className="space-y-4 rounded-lg border border-[#DDD4C5] bg-[#F7F3EA]/70 p-4 dark:border-[#332D27] dark:bg-[#1E1A16]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs font-semibold uppercase tracking-wide text-[#5C5347] dark:text-[#B8AFA2]">
+                      Apariencia de la mascota flotante
+                    </h3>
+                    <p className="mt-0.5 text-xs text-[#6B6155] dark:text-[#A39A8C]">
+                      Configura cómo se muestra el gusanito animado en la esquina inferior derecha.
+                    </p>
+                  </div>
+                  <label className="inline-flex cursor-pointer items-center gap-2 rounded-md border border-[#CFC5B4] bg-[#FAF7F0] px-3 py-1.5 text-xs font-medium text-[#2E2924] dark:border-[#3E372F] dark:bg-[#27231E] dark:text-[#E5DFD3]">
+                    <input
+                      type="checkbox"
+                      checked={mascotPrefs.visible}
+                      onChange={(e) => {
+                        setMascotError(null);
+                        void onSaveMascotPrefs({ visible: e.target.checked }).then(() =>
+                          setSaveMessage(
+                            e.target.checked
+                              ? 'Mascota flotante activada.'
+                              : 'Mascota flotante oculta (aún accesible desde «Asistente IA»).'
+                          )
+                        );
+                      }}
+                      className="h-4 w-4 accent-[#1F4E43]"
+                    />
+                    Mostrar mascota flotante
+                  </label>
+                </div>
+
+                {/* Background mode */}
+                <div className="space-y-2">
+                  <p className="text-xs font-medium text-[#2E2924] dark:text-[#E5DFD3]">
+                    Modo de fondo
+                  </p>
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                    {(
+                      [
+                        {
+                          id: 'transparent' as MascotBackgroundMode,
+                          label: 'Transparente puro',
+                          hint: 'Por defecto · optimizado para los .webp transparentes',
+                        },
+                        {
+                          id: 'medallion' as MascotBackgroundMode,
+                          label: 'Medallón circular',
+                          hint: 'Marco circular suave con borde y sombra editorial',
+                        },
+                        {
+                          id: 'auto' as MascotBackgroundMode,
+                          label: 'Automático',
+                          hint: 'Halo suave translúcido adaptado a tema claro y oscuro',
+                        },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          setMascotError(null);
+                          void onSaveMascotPrefs({ backgroundMode: opt.id }).then(() =>
+                            setSaveMessage(`Modo de fondo cambiado a «${opt.label}».`)
+                          );
+                        }}
+                        className={`rounded-lg border p-3 text-left transition-colors ${
+                          mascotPrefs.backgroundMode === opt.id
+                            ? 'border-[#1F4E43] bg-[#EAF2EF] dark:border-[#5AB39C] dark:bg-[#1A2D28]'
+                            : 'border-[#D4CBB9] bg-[#FAF7F0] hover:bg-[#F2ECE0] dark:border-[#3A342C] dark:bg-[#24201B] dark:hover:bg-[#2D2822]'
+                        }`}
+                      >
+                        <p className="text-xs font-semibold text-[#1E1B18] dark:text-[#F0EBE1]">
+                          {opt.label}
+                        </p>
+                        <p className="mt-1 text-[11px] leading-snug text-[#6B6155] dark:text-[#A39A8C]">
+                          {opt.hint}
+                        </p>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Size selector */}
+                <div className="space-y-2">
+                  <p className="text-xs font-medium text-[#2E2924] dark:text-[#E5DFD3]">
+                    Tamaño
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    {(
+                      [
+                        { id: 'small' as MascotSize, label: `Pequeño (${MASCOT_SIZE_PX.small}px)` },
+                        {
+                          id: 'medium' as MascotSize,
+                          label: `Mediano (${MASCOT_SIZE_PX.medium}px · por defecto)`,
+                        },
+                        { id: 'large' as MascotSize, label: `Grande (${MASCOT_SIZE_PX.large}px)` },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          setMascotError(null);
+                          void onSaveMascotPrefs({ size: opt.id }).then(() =>
+                            setSaveMessage(`Tamaño de mascota ajustado a ${MASCOT_SIZE_PX[opt.id]}px.`)
+                          );
+                        }}
+                        className={`rounded-md border px-3 py-1.5 text-xs font-medium transition-colors tabular-nums ${
+                          mascotPrefs.size === opt.id
+                            ? 'border-[#1F4E43] bg-[#1F4E43] text-[#FAF7F0] dark:border-[#4E9A84] dark:bg-[#2A6859]'
+                            : 'border-[#CFC5B4] bg-[#FAF7F0] text-[#2E2924] hover:bg-[#ECE4D5] dark:border-[#3E372F] dark:bg-[#24201B] dark:text-[#E5DFD3] dark:hover:bg-[#322D27]'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {/* Optional local overrides in userData */}
+              <div className="space-y-4 rounded-lg border border-[#DDD4C5] bg-[#F7F3EA]/70 p-4 dark:border-[#332D27] dark:bg-[#1E1A16]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs font-semibold uppercase tracking-wide text-[#5C5347] dark:text-[#B8AFA2]">
+                      Animaciones por estado (personalización local opcional)
+                    </h3>
+                    <p className="mt-0.5 text-xs text-[#6B6155] dark:text-[#A39A8C]">
+                      Puedes reemplazar cualquier estado con un archivo local (
+                      <span className="font-mono">.webp, .gif, .png, .webm</span>). Se guarda solo en{' '}
+                      <span className="font-mono">userData</span> y nunca en GitHub.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={busyMascotState !== null}
+                    onClick={() => {
+                      setMascotError(null);
+                      setBusyMascotState('all');
+                      void onResetMascotOverrides()
+                        .then(() => setSaveMessage('Gusanito restaurado a sus 7 animaciones por defecto.'))
+                        .catch((err) =>
+                          setMascotError(
+                            err instanceof Error
+                              ? err.message
+                              : 'No se pudo restaurar la mascota.'
+                          )
+                        )
+                        .finally(() => setBusyMascotState(null));
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[#CFC5B4] bg-[#FAF7F0] px-3 py-1.5 text-xs font-medium text-[#2E2924] transition-colors hover:bg-[#ECE4D5] disabled:opacity-50 dark:border-[#3E372F] dark:bg-[#27231E] dark:text-[#E5DFD3] dark:hover:bg-[#322D27] whitespace-nowrap"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    Restaurar gusanito por defecto
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  {MASCOT_STATE_CATALOG.map((item) => {
+                    const customOverride = mascotPrefs.customOverrides[item.state];
+                    const resolved = resolveMascotAsset(item.state, mascotPrefs.customOverrides);
+                    const isBusy = busyMascotState === item.state;
+                    return (
+                      <div
+                        key={item.state}
+                        className="flex items-center gap-3 rounded-lg border border-[#DDD4C5] bg-[#FAF7F0] p-2.5 dark:border-[#3A342C] dark:bg-[#24201B]"
+                      >
+                        <div className="flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-[#E5DDD0] bg-[#F2ECE0]/70 dark:border-[#332D27] dark:bg-[#1B1815]">
+                          {resolved.src ? (
+                            resolved.isVideo ? (
+                              <video
+                                src={resolved.src}
+                                autoPlay
+                                loop
+                                muted
+                                playsInline
+                                className="h-11 w-11 object-contain"
+                              />
+                            ) : (
+                              <img
+                                src={resolved.src}
+                                alt={item.label}
+                                className="h-11 w-11 object-contain"
+                              />
+                            )
+                          ) : null}
+                        </div>
+
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <p className="truncate text-xs font-semibold text-[#1E1B18] dark:text-[#F0EBE1]">
+                              {item.label}
+                            </p>
+                            {customOverride && (
+                              <span className="rounded bg-[#EAF2EF] px-1.5 py-0.5 text-[10px] font-medium text-[#1F4E43] dark:bg-[#1A2D28] dark:text-[#6EC5AD]">
+                                Local
+                              </span>
+                            )}
+                          </div>
+                          <p className="truncate text-[11px] text-[#6B6155] dark:text-[#A39A8C]">
+                            {customOverride ? customOverride.fileName : item.description}
+                          </p>
+                          <div className="mt-1.5 flex items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={!window.epubPrep || busyMascotState !== null}
+                              title={
+                                window.epubPrep
+                                  ? 'Elegir archivo .webp, .gif, .png o .webm desde tu equipo'
+                                  : 'Disponible en la aplicación de escritorio Electron'
+                              }
+                              onClick={() => {
+                                setMascotError(null);
+                                setBusyMascotState(item.state);
+                                void onPickMascotOverride(item.state)
+                                  .then((updated) => {
+                                    if (updated) {
+                                      setSaveMessage(
+                                        `Animación personalizada guardada en userData para «${item.label}».`
+                                      );
+                                    }
+                                  })
+                                  .catch((err) =>
+                                    setMascotError(
+                                      err instanceof Error
+                                        ? err.message
+                                        : 'No se pudo cargar la animación seleccionada.'
+                                    )
+                                  )
+                                  .finally(() => setBusyMascotState(null));
+                              }}
+                              className="inline-flex items-center gap-1 rounded border border-[#CFC5B4] bg-[#F6F1E7] px-2 py-0.5 text-[11px] font-medium text-[#2E2924] transition-colors hover:bg-[#ECE4D5] disabled:opacity-50 dark:border-[#3E372F] dark:bg-[#2B2621] dark:text-[#E5DFD3] dark:hover:bg-[#352F29]"
+                            >
+                              {isBusy ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <Upload className="h-3 w-3" />
+                              )}
+                              Reemplazar
+                            </button>
+                            {customOverride && (
+                              <button
+                                type="button"
+                                disabled={busyMascotState !== null}
+                                onClick={() => {
+                                  setMascotError(null);
+                                  setBusyMascotState(item.state);
+                                  void onResetMascotOverrides(item.state)
+                                    .then(() =>
+                                      setSaveMessage(`Estado «${item.label}» restaurado por defecto.`)
+                                    )
+                                    .finally(() => setBusyMascotState(null));
+                                }}
+                                className="text-[11px] font-medium text-[#8E2A2A] hover:underline dark:text-red-400"
+                              >
+                                Restaurar
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Footer */}
@@ -942,6 +1759,17 @@ export function SettingsModal({
               >
                 <Save className="h-3.5 w-3.5" />
                 {isSaving ? 'Guardando…' : 'Guardar configuración'}
+              </button>
+            )}
+            {activeTab === 'ai' && (
+              <button
+                type="button"
+                onClick={() => void handleSaveAiConfig()}
+                disabled={isSavingAi}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#1F4E43] px-4 py-2 text-xs font-medium text-[#FAF7F0] transition-colors hover:bg-[#173D34] disabled:opacity-60 dark:bg-[#2A6859] dark:hover:bg-[#337B6A]"
+              >
+                <Save className="h-3.5 w-3.5" />
+                {isSavingAi ? 'Guardando…' : 'Guardar configuración IA'}
               </button>
             )}
           </div>

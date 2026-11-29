@@ -1,8 +1,12 @@
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { app, BrowserWindow, dialog, ipcMain, session, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, safeStorage, session, shell } from 'electron';
 import sharp from 'sharp';
+import { AiChatService } from './ai/chatService.ts';
+import { isValidMascotState, MascotAssetStore } from './ai/mascotStore.ts';
+import { testAiProviderConnection } from './ai/providerAdapter.ts';
+import { AiSecretStore } from './ai/secretStore.ts';
 import { createUserDataDatabase, type EpubPrepDatabase } from './db/sqlite.ts';
 import { scanEpubPaths } from './epub/reader.ts';
 import {
@@ -10,6 +14,7 @@ import {
   cleanupTempFilesSync,
   exportApprovedBatch,
 } from './epub/writer.ts';
+import { autoOptimizeBooksBatch } from './normalizer/autoOptimizer.ts';
 import { normalizeAndSearchBatch } from './normalizer/rules.ts';
 import {
   clearAvailabilityCache,
@@ -28,8 +33,16 @@ import {
 import { testDirectoryAccessPath } from './utils/fsCheck.ts';
 import { DownloadsWatcher } from './watcher/downloadsWatcher.ts';
 import type {
+  AiChatRequest,
+  AiChatResponse,
+  AiConnectionTestResult,
+  AiPersonaMode,
+  AiSettingsUpdateInput,
+  AiSettingsView,
   AppSettings,
   AppUpdateState,
+  AutoOptimizeRequest,
+  AutoOptimizeResult,
   AvailabilityQueryInput,
   BookAvailabilityResult,
   BookDraft,
@@ -41,6 +54,9 @@ import type {
   EpubBook,
   ExportBatchSummary,
   ExportBookRequest,
+  MascotPreferences,
+  MascotPreferencesUpdateInput,
+  MascotState,
   OpenSourceUrlRequest,
   RestoredSessionPayload,
   ScanResult,
@@ -56,6 +72,9 @@ const isSmokeTest = process.argv.includes('--smoke-test') || process.env.ELECTRO
 
 let mainWindow: BrowserWindow | null = null;
 let db: EpubPrepDatabase | null = null;
+let aiSecretStore: AiSecretStore | null = null;
+let aiChatService: AiChatService | null = null;
+let mascotAssetStore: MascotAssetStore | null = null;
 let updater: AutoUpdaterController | null = null;
 let downloadsWatcher: DownloadsWatcher | null = null;
 let isHandlingFatalError = false;
@@ -136,6 +155,34 @@ function getDb(): EpubPrepDatabase {
     db = createUserDataDatabase(app.getPath('userData'), defaultDownloadsDir);
   }
   return db;
+}
+
+function getAiSecretStore(): AiSecretStore {
+  if (!aiSecretStore) {
+    aiSecretStore = new AiSecretStore({
+      userDataDir: app.getPath('userData'),
+      safeStorage,
+    });
+  }
+  return aiSecretStore;
+}
+
+function getAiChatService(): AiChatService {
+  if (!aiChatService) {
+    aiChatService = new AiChatService({
+      secretStore: getAiSecretStore(),
+    });
+  }
+  return aiChatService;
+}
+
+function getMascotStore(): MascotAssetStore {
+  if (!mascotAssetStore) {
+    mascotAssetStore = new MascotAssetStore({
+      userDataDir: app.getPath('userData'),
+    });
+  }
+  return mascotAssetStore;
 }
 
 function truncateHistoryValue(value: string, maxLen = 110): string {
@@ -303,6 +350,7 @@ function buildContentSecurityPolicy(): string {
       "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
       "font-src 'self' https://fonts.gstatic.com data:",
       "img-src 'self' data: blob: https:",
+      "media-src 'self' data: blob:",
       "connect-src 'self' http://localhost:3000 http://127.0.0.1:3000 ws://localhost:3000 ws://127.0.0.1:3000",
       "object-src 'none'",
       "base-uri 'self'",
@@ -315,6 +363,7 @@ function buildContentSecurityPolicy(): string {
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
     "font-src 'self' https://fonts.gstatic.com data:",
     "img-src 'self' data: blob: https:",
+    "media-src 'self' data: blob:",
     "connect-src 'self'",
     "object-src 'none'",
     "base-uri 'self'",
@@ -759,6 +808,124 @@ function registerIpcHandlers(): void {
           error: error instanceof Error ? error.message : 'No se pudo abrir el enlace.',
         };
       }
+    }
+  );
+
+  // Prompt 4: Encrypted AI settings, PersonaManager, Multi-Provider Chat & Auto-Optimizer
+  ipcMain.handle('ai:get-settings', (): AiSettingsView => {
+    return getAiSecretStore().getSettingsView();
+  });
+
+  ipcMain.handle('ai:save-settings', (_event, input: unknown): AiSettingsView => {
+    const safeInput =
+      input && typeof input === 'object' ? (input as AiSettingsUpdateInput) : {};
+    return getAiSecretStore().saveSettings(safeInput);
+  });
+
+  ipcMain.handle(
+    'ai:test-connection',
+    async (_event, override?: unknown): Promise<AiConnectionTestResult> => {
+      const safeOverride =
+        override && typeof override === 'object'
+          ? (override as AiSettingsUpdateInput)
+          : undefined;
+      const effectiveConfig = getAiSecretStore().resolveEffectiveConfig(safeOverride);
+      return testAiProviderConnection(effectiveConfig);
+    }
+  );
+
+  ipcMain.handle(
+    'ai:get-persona-state',
+    (): { mode: AiPersonaMode; assistantName: string } => {
+      return getAiChatService().getPersonaState();
+    }
+  );
+
+  ipcMain.handle('ai:reset-session', (): { mode: AiPersonaMode } => {
+    return getAiChatService().resetSession();
+  });
+
+  ipcMain.handle('ai:chat', async (_event, payload: unknown): Promise<AiChatResponse> => {
+    const req = payload as AiChatRequest;
+    const settings = getDb().getSettings();
+    return getAiChatService().handleChatMessage({
+      message: typeof req?.message === 'string' ? req.message : '',
+      books: Array.isArray(req?.books) ? req.books : [],
+      draftsById: req?.draftsById && typeof req.draftsById === 'object' ? req.draftsById : {},
+      proposalsById:
+        req?.proposalsById && typeof req.proposalsById === 'object' ? req.proposalsById : {},
+      libraryContext: Array.isArray(req?.libraryContext) ? req.libraryContext : [],
+      defaultDestinationPath: req?.defaultDestinationPath || settings.nasIngestPath,
+    });
+  });
+
+  ipcMain.handle(
+    'optimizer:run',
+    async (_event, payload: unknown): Promise<AutoOptimizeResult> => {
+      const req = payload as AutoOptimizeRequest;
+      const aiConfig = getAiSecretStore().getDecryptedConfig();
+      return autoOptimizeBooksBatch(
+        {
+          scope: req?.scope === 'series' ? 'series' : 'all',
+          seriesName: typeof req?.seriesName === 'string' ? req.seriesName : undefined,
+          orderMode: req?.orderMode === 'chronological' ? 'chronological' : 'publication',
+          useAiIfConfigured: req?.useAiIfConfigured !== false,
+          books: Array.isArray(req?.books) ? req.books : [],
+          draftsById: req?.draftsById && typeof req.draftsById === 'object' ? req.draftsById : {},
+          proposalsById:
+            req?.proposalsById && typeof req.proposalsById === 'object' ? req.proposalsById : {},
+        },
+        { aiConfig }
+      );
+    }
+  );
+
+  // Prompt 5: Local mascot preferences & custom animation overrides (stored only in userData)
+  ipcMain.handle('mascot:get-preferences', (): MascotPreferences => {
+    return getMascotStore().getPreferences();
+  });
+
+  ipcMain.handle(
+    'mascot:save-preferences',
+    (_event, partial: unknown): MascotPreferences => {
+      const safePartial =
+        partial && typeof partial === 'object' ? (partial as MascotPreferencesUpdateInput) : {};
+      return getMascotStore().savePreferences(safePartial);
+    }
+  );
+
+  ipcMain.handle(
+    'mascot:pick-override-asset',
+    async (_event, state: unknown): Promise<MascotPreferences | null> => {
+      if (!isValidMascotState(state)) {
+        throw new Error('Estado de mascota inválido.');
+      }
+      const win = BrowserWindow.getFocusedWindow() ?? mainWindow;
+      const openDialogOptions: Electron.OpenDialogOptions = {
+        title: `Seleccionar animación para estado (${state})`,
+        properties: ['openFile'],
+        filters: [
+          {
+            name: 'Animaciones e imágenes compatibles',
+            extensions: ['webp', 'gif', 'png', 'webm'],
+          },
+        ],
+      };
+      const result = win
+        ? await dialog.showOpenDialog(win, openDialogOptions)
+        : await dialog.showOpenDialog(openDialogOptions);
+      if (result.canceled || result.filePaths.length === 0) {
+        return null;
+      }
+      return getMascotStore().setCustomOverride(state as MascotState, result.filePaths[0]);
+    }
+  );
+
+  ipcMain.handle(
+    'mascot:reset-overrides',
+    (_event, state?: unknown): MascotPreferences => {
+      const targetState = isValidMascotState(state) ? (state as MascotState) : undefined;
+      return getMascotStore().resetOverrides(targetState);
     }
   );
 }

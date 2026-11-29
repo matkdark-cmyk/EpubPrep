@@ -410,6 +410,230 @@ export interface OpenSourceUrlRequest {
   title?: string;
 }
 
+export type AiProviderType = 'openai_compatible' | 'gemini' | 'anthropic';
+export type AiPersonaMode = 'librarian' | 'assistant';
+
+export interface AiSettingsView {
+  provider: AiProviderType;
+  baseUrl: string;
+  model: string;
+  hasApiKey: boolean;
+  assistantName: string;
+  hasWakeAssistantPhrase: boolean;
+  returnLibraryPhrase: string;
+  proactiveSuggestionsEnabled: boolean;
+  encryptionBackend: 'safeStorage' | 'local_aes';
+  updatedAt: string;
+}
+
+export interface AiSettingsUpdateInput {
+  provider?: AiProviderType;
+  baseUrl?: string;
+  model?: string;
+  apiKey?: string;
+  clearApiKey?: boolean;
+  assistantName?: string;
+  wakeAssistantPhrase?: string;
+  clearWakeAssistantPhrase?: boolean;
+  returnLibraryPhrase?: string;
+  proactiveSuggestionsEnabled?: boolean;
+}
+
+export interface AiConnectionTestResult {
+  ok: boolean;
+  provider: AiProviderType;
+  model: string;
+  latencyMs: number;
+  message: string;
+}
+
+export interface CoverQualityScore {
+  score: number;
+  width: number | null;
+  height: number | null;
+  sizeBytes: number | null;
+  aspectRatio: number | null;
+  isIdealProportion: boolean;
+  isProtectedOriginal: boolean;
+  reasons: string[];
+}
+
+export interface AutoOptimizeBookChange {
+  bookId: string;
+  titleBefore: string;
+  titleAfter: string;
+  seriesBefore: string;
+  seriesAfter: string;
+  seriesIndexBefore: string;
+  seriesIndexAfter: string;
+  coverChanged: boolean;
+  coverLabel?: string;
+  selectedCover?: SelectedCoverDraft | null;
+  reasons: string[];
+}
+
+export interface AutoOptimizeRequest {
+  scope: 'all' | 'series';
+  seriesName?: string;
+  orderMode?: 'publication' | 'chronological';
+  useAiIfConfigured?: boolean;
+  books: EpubBook[];
+  draftsById: Record<string, BookDraft>;
+  proposalsById: Record<string, BookNormalizationProposal>;
+}
+
+export interface AutoOptimizeResult {
+  scope: 'all' | 'series';
+  seriesName?: string;
+  orderedBookIds: string[];
+  updatedDraftsById: Record<string, BookDraft>;
+  changes: AutoOptimizeBookChange[];
+  stats: {
+    orderedCount: number;
+    coversUpgradedCount: number;
+    titlesCleanedCount: number;
+    seriesUnifiedCount: number;
+  };
+  usedAi: boolean;
+  summary: string;
+}
+
+export type AiToolName =
+  | 'auto_optimize_books'
+  | 'update_books_metadata'
+  | 'select_best_covers'
+  | 'discard_duplicates'
+  | 'prepare_nas_export';
+
+export interface LibraryBookSummaryItem {
+  bookId: string;
+  title: string;
+  author: string;
+  series: string | null;
+  seriesIndex: string | null;
+  publishYear: number | null;
+  language: string;
+  fileSizeKb: number;
+  coverWidth: number | null;
+  coverHeight: number | null;
+  coverSizeKb: number | null;
+  bestCandidateCoverWidth: number | null;
+  bestCandidateCoverHeight: number | null;
+  coverCandidatesCount: number;
+  approved: boolean;
+  duplicateGroupKey: string | null;
+}
+
+export interface AiPendingConfirmation {
+  id: string;
+  toolName: 'discard_duplicates' | 'prepare_nas_export';
+  title: string;
+  summary: string;
+  details: string[];
+  payload: {
+    bookIds?: string[];
+    discardBookIds?: string[];
+    keptBookIds?: string[];
+    destinationPath?: string;
+    strategy?: 'keep_best_quality';
+  };
+  status: 'pending' | 'confirmed' | 'cancelled';
+}
+
+export interface AiMetadataUpdateItem {
+  bookId: string;
+  title?: string;
+  author?: string;
+  series?: string;
+  seriesIndex?: string;
+}
+
+export interface AiAppliedToolAction {
+  toolName: AiToolName;
+  summary: string;
+  orderedBookIds?: string[];
+  updatedDraftsById?: Record<string, BookDraft>;
+  metadataUpdates?: AiMetadataUpdateItem[];
+  coverSelections?: Array<{ bookId: string; cover: SelectedCoverDraft }>;
+}
+
+export interface AiChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  mode: AiPersonaMode;
+  timestamp: string;
+  actions?: AiAppliedToolAction[];
+  pendingConfirmation?: AiPendingConfirmation;
+  isModeTransition?: boolean;
+  isError?: boolean;
+}
+
+export interface AiChatRequest {
+  message: string;
+  books: EpubBook[];
+  draftsById: Record<string, BookDraft>;
+  proposalsById: Record<string, BookNormalizationProposal>;
+  libraryContext: LibraryBookSummaryItem[];
+  defaultDestinationPath?: string;
+}
+
+export interface AiChatResponse {
+  reply: string;
+  mode: AiPersonaMode;
+  assistantName: string;
+  modeChanged: boolean;
+  actions: AiAppliedToolAction[];
+  pendingConfirmation?: AiPendingConfirmation;
+  isError?: boolean;
+}
+
+export interface ProactiveSuggestion {
+  id: string;
+  kind: 'low_res_cover' | 'duplicates' | 'unconfirmed_order' | 'missing_books';
+  title: string;
+  description: string;
+  count: number;
+  actionLabel: string;
+  actionKind: 'optimize' | 'discard_duplicates' | 'chat';
+  actionPrompt: string;
+  seriesName?: string;
+}
+
+export type MascotState =
+  | 'sleeping'
+  | 'sorting_books'
+  | 'thinking'
+  | 'personal_mode'
+  | 'proactive_idea'
+  | 'exporting_success'
+  | 'error_confused';
+
+export type MascotBackgroundMode = 'transparent' | 'medallion' | 'auto';
+export type MascotSize = 'small' | 'medium' | 'large';
+
+export interface MascotCustomOverride {
+  state: MascotState;
+  fileName: string;
+  mimeType: string;
+  dataUrl: string;
+  isVideo: boolean;
+  updatedAt: string;
+}
+
+export interface MascotPreferences {
+  visible: boolean;
+  backgroundMode: MascotBackgroundMode;
+  size: MascotSize;
+  customOverrides: Partial<Record<MascotState, MascotCustomOverride>>;
+}
+
+export interface MascotPreferencesUpdateInput {
+  visible?: boolean;
+  backgroundMode?: MascotBackgroundMode;
+  size?: MascotSize;
+}
+
 export interface EpubPrepApi {
   readonly isElectron: true;
   selectFiles: () => Promise<ScanResult>;
@@ -449,6 +673,17 @@ export interface EpubPrepApi {
   upsertSearchSource: (source: Omit<SearchSourceConfig, 'updatedAt'>) => Promise<SearchSourceConfig>;
   deleteSearchSource: (id: string) => Promise<boolean>;
   openSourceUrl: (payload: OpenSourceUrlRequest) => Promise<{ ok: boolean; error?: string }>;
+  getAiSettings: () => Promise<AiSettingsView>;
+  saveAiSettings: (input: AiSettingsUpdateInput) => Promise<AiSettingsView>;
+  testAiConnection: (override?: AiSettingsUpdateInput) => Promise<AiConnectionTestResult>;
+  getAiPersonaState: () => Promise<{ mode: AiPersonaMode; assistantName: string }>;
+  resetAiChatSession: () => Promise<{ mode: AiPersonaMode }>;
+  sendAiChatMessage: (request: AiChatRequest) => Promise<AiChatResponse>;
+  autoOptimizeBooks: (request: AutoOptimizeRequest) => Promise<AutoOptimizeResult>;
+  getMascotPreferences: () => Promise<MascotPreferences>;
+  saveMascotPreferences: (partial: MascotPreferencesUpdateInput) => Promise<MascotPreferences>;
+  pickMascotOverrideAsset: (state: MascotState) => Promise<MascotPreferences | null>;
+  resetMascotOverrides: (state?: MascotState) => Promise<MascotPreferences>;
 }
 
 declare global {

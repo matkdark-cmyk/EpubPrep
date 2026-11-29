@@ -1,7 +1,15 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type {
+  AiChatRequest,
+  AiChatResponse,
+  AiConnectionTestResult,
+  AiPersonaMode,
+  AiSettingsUpdateInput,
+  AiSettingsView,
   AppSettings,
   AppUpdateState,
+  AutoOptimizeRequest,
+  AutoOptimizeResult,
   AvailabilityQueryInput,
   BookAvailabilityResult,
   BookNormalizationProposal,
@@ -13,6 +21,9 @@ import type {
   ExportBatchSummary,
   ExportBookRequest,
   ExportProgressEvent,
+  MascotPreferences,
+  MascotPreferencesUpdateInput,
+  MascotState,
   OpenSourceUrlRequest,
   RestoredSessionPayload,
   ScanResult,
@@ -124,6 +135,27 @@ const epubPrepApi: EpubPrepApi = {
     ipcRenderer.invoke('db:delete-search-source', id),
   openSourceUrl: (payload: OpenSourceUrlRequest): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('sources:open-url', payload),
+  getAiSettings: (): Promise<AiSettingsView> => ipcRenderer.invoke('ai:get-settings'),
+  saveAiSettings: (input: AiSettingsUpdateInput): Promise<AiSettingsView> =>
+    ipcRenderer.invoke('ai:save-settings', input),
+  testAiConnection: (override?: AiSettingsUpdateInput): Promise<AiConnectionTestResult> =>
+    ipcRenderer.invoke('ai:test-connection', override),
+  getAiPersonaState: (): Promise<{ mode: AiPersonaMode; assistantName: string }> =>
+    ipcRenderer.invoke('ai:get-persona-state'),
+  resetAiChatSession: (): Promise<{ mode: AiPersonaMode }> =>
+    ipcRenderer.invoke('ai:reset-session'),
+  sendAiChatMessage: (request: AiChatRequest): Promise<AiChatResponse> =>
+    ipcRenderer.invoke('ai:chat', request),
+  autoOptimizeBooks: (request: AutoOptimizeRequest): Promise<AutoOptimizeResult> =>
+    ipcRenderer.invoke('optimizer:run', request),
+  getMascotPreferences: (): Promise<MascotPreferences> =>
+    ipcRenderer.invoke('mascot:get-preferences'),
+  saveMascotPreferences: (partial: MascotPreferencesUpdateInput): Promise<MascotPreferences> =>
+    ipcRenderer.invoke('mascot:save-preferences', partial),
+  pickMascotOverrideAsset: (state: MascotState): Promise<MascotPreferences | null> =>
+    ipcRenderer.invoke('mascot:pick-override-asset', state),
+  resetMascotOverrides: (state?: MascotState): Promise<MascotPreferences> =>
+    ipcRenderer.invoke('mascot:reset-overrides', state),
 };
 
 contextBridge.exposeInMainWorld('epubPrep', epubPrepApi);

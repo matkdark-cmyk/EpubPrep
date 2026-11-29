@@ -16,10 +16,12 @@ import {
   Hash,
   ImageOff,
   ListOrdered,
+  Loader2,
   RotateCcw,
   ShieldCheck,
   Sparkles,
   Trash2,
+  Wand2,
 } from 'lucide-react';
 import {
   countModifiedFields,
@@ -54,6 +56,7 @@ interface BookTableProps {
   canonicalSeries: CanonicalAlias[];
   isLoading: boolean;
   isNormalizing: boolean;
+  isOptimizing: boolean;
   viewMode: 'grouped' | 'flat';
   blockSortModes: Record<string, BlockSortMode>;
   duplicatesById: Record<string, DuplicateBookInfo>;
@@ -70,6 +73,7 @@ interface BookTableProps {
   ) => void;
   onUnifyBlockSeries: (blockIds: string[], unifiedSeriesName: string) => void;
   onOpenMissingBooks: (block: BookBlock) => void;
+  onAutoOptimizeBlock: (seriesName: string) => void;
   onClearSelection: () => void;
   onUpdateField: (bookId: string, field: ProposalFieldName, value: string) => void;
   onAcceptSuggestion: (bookId: string, suggestion: FieldSuggestion) => void;
@@ -264,6 +268,7 @@ export function BookTable({
   canonicalSeries,
   isLoading,
   isNormalizing,
+  isOptimizing,
   viewMode,
   blockSortModes,
   duplicatesById,
@@ -276,6 +281,7 @@ export function BookTable({
   onRenumberBlock,
   onUnifyBlockSeries,
   onOpenMissingBooks,
+  onAutoOptimizeBlock,
   onClearSelection,
   onUpdateField,
   onAcceptSuggestion,
@@ -755,6 +761,21 @@ export function BookTable({
                               </button>
                             );
                           })()}
+
+                          <button
+                            type="button"
+                            onClick={() => onAutoOptimizeBlock(block.title)}
+                            disabled={isOptimizing || isNormalizing}
+                            title="Ordenar esta saga, limpiar mayúsculas en español y elegir las mejores portadas HD sin degradar"
+                            className="inline-flex items-center gap-1.5 rounded-md border border-[#1F4E43] bg-[#EAF2EF] px-2.5 py-1.5 text-xs font-medium text-[#1F4E43] transition-colors hover:bg-[#DCEAE4] disabled:opacity-60 dark:border-[#4E9A84] dark:bg-[#1A2D28] dark:text-[#6EC5AD] dark:hover:bg-[#223B34] whitespace-nowrap"
+                          >
+                            {isOptimizing ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Wand2 className="h-3.5 w-3.5" />
+                            )}
+                            Auto-optimizar bloque
+                          </button>
                         </>
                       )}
 
