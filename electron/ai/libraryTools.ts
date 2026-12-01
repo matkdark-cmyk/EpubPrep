@@ -1,3 +1,6 @@
+import path from 'node:path';
+import { normalizeCanonicalText } from '../../src/lib/duplicateDetector.ts';
+import { isBookEditedInWorkbench } from '../../src/lib/reviewHelpers.ts';
 import {
   detectDuplicateBooks,
   extractBookPublishYear,
@@ -9,6 +12,9 @@ import type {
   BookDraft,
   BookNormalizationProposal,
   CatalogSourceItem,
+  ClearCompletedWorkbenchResult,
+  DuplicateDestinationMode,
+  DuplicateQuarantineConfig,
   EpubBook,
   LibraryBookSummaryItem,
   LocalLibraryAccessConfig,
@@ -16,12 +22,17 @@ import type {
   SearchCatalogSourcesResult,
   SearchSourceConfig,
   SelectedCoverDraft,
+  SeriesCleanupExecuteRequest,
+  SeriesCleanupExecuteResult,
+  SeriesCleanupPlan,
+  WorkbenchCleanupPlan,
 } from '../../src/types/epub.ts';
 import {
   autoOptimizeBooksBatch,
   scoreCoverCandidate,
   selectBestCoverForBook,
 } from '../normalizer/autoOptimizer.ts';
+import { isPathInsideDirectory } from '../utils/safeFileOps.ts';
 import {
   crossReferenceCatalogWithLocal,
   scanLocalLibrary,
@@ -33,8 +44,26 @@ import type {
   UnifiedToolDefinition,
 } from './providerAdapter.ts';
 import type { DecryptedAiConfig } from './secretStore.ts';
+import {
+  analyzeSeriesCleanup,
+  executeSeriesCleanupOnDisk,
+} from './seriesCleanupEngine.ts';
+import {
+  clearCompletedFromWorkbench,
+  PersistentCollectionStore,
+  previewWorkbenchCleanup,
+} from './workbenchCollectionStore.ts';
 
-export { crossReferenceCatalogWithLocal, scanLocalLibrary, searchCatalogSources };
+export {
+  analyzeSeriesCleanup,
+  clearCompletedFromWorkbench,
+  crossReferenceCatalogWithLocal,
+  executeSeriesCleanupOnDisk,
+  PersistentCollectionStore,
+  previewWorkbenchCleanup,
+  scanLocalLibrary,
+  searchCatalogSources,
+};
 
 /**
  * Tool catalog exposed exclusively in 'librarian' mode.
@@ -111,9 +140,47 @@ export const LIBRARY_TOOL_DEFINITIONS: UnifiedToolDefinition[] = [
     },
   },
   {
+    name: 'analyze_series_cleanup',
+    description:
+      'Analiza una saga (o toda la mesa) SIN tocar el disco: detecta duplicados por obra canónica (distinta edición, portada, tomo mal numerado o ES/EN), identifica copias dañadas, separa volúmenes partidos legítimos y prepara un plan estructurado de libros conservados ordenados + duplicados a apartar para pedir confirmación en 1 paso.',
+    parameters: {
+      type: 'object',
+      properties: {
+        seriesName: {
+          type: 'string',
+          description: 'Nombre de la saga a limpiar y ordenar (opcional; omite o usa "all" para analizar toda la mesa).',
+        },
+        orderMode: {
+          type: 'string',
+          enum: ['publication', 'chronological'],
+          description: 'Orden oficial de publicación (por defecto) o cronológico interno.',
+        },
+      },
+    },
+  },
+  {
+    name: 'execute_series_cleanup',
+    description:
+      'Ejecuta el plan de limpieza y orden de saga previamente mostrado por analyze_series_cleanup. SOLO se ejecuta si el usuario ya confirmó explícitamente.',
+    parameters: {
+      type: 'object',
+      properties: {
+        planId: {
+          type: 'string',
+          description: 'ID del plan pendiente previamente propuesto al usuario.',
+        },
+        destinationMode: {
+          type: 'string',
+          enum: ['folder', 'trash'],
+          description: 'Destino de duplicados: "folder" (carpeta <Saga> duplicados) o "trash" (Papelera).',
+        },
+      },
+    },
+  },
+  {
     name: 'discard_duplicates',
     description:
-      'Detecta copias duplicadas en la sesión, elige conservar la de mayor calidad (portada HD + peso) y genera una tarjeta de confirmación en 1 clic antes de quitar los duplicados.',
+      'Detecta copias duplicadas en la sesión por obra canónica y calidad, eligiendo la mejor copia y generando una tarjeta interactiva de confirmación antes de apartar los duplicados.',
     parameters: {
       type: 'object',
       properties: {
@@ -121,6 +188,10 @@ export const LIBRARY_TOOL_DEFINITIONS: UnifiedToolDefinition[] = [
           type: 'string',
           enum: ['keep_best_quality'],
           description: 'Estrategia de conservación de mejor calidad.',
+        },
+        seriesName: {
+          type: 'string',
+          description: 'Saga opcional sobre la que acotar el análisis.',
         },
       },
       required: ['strategy'],
@@ -172,7 +243,7 @@ export const LIBRARY_TOOL_DEFINITIONS: UnifiedToolDefinition[] = [
   {
     name: 'scan_local_library',
     description:
-      'Revisa en modo estrictamente de solo lectura la carpeta de biblioteca o índice SQLite (.db) vinculado localmente para detectar qué libros de una saga o autor ya posee el usuario. Respeta siempre la compuerta de permisos en el proceso principal; nunca modifica, mueve ni borra archivos. Funciona incluso con 0 libros en la mesa.',
+      'Revisa en modo estrictamente de solo lectura la carpeta de biblioteca o índice SQLite (.db) vinculado localmente (y el registro persistente de colección en userData) para detectar qué libros de una saga o autor ya posee el usuario o ya fueron editados y exportados al NAS. Respeta siempre la compuerta de permisos en el proceso principal; nunca modifica, mueve ni borra archivos. Funciona incluso con 0 libros en la mesa.',
     parameters: {
       type: 'object',
       properties: {
@@ -190,6 +261,39 @@ export const LIBRARY_TOOL_DEFINITIONS: UnifiedToolDefinition[] = [
         },
       },
       required: ['query'],
+    },
+  },
+  {
+    name: 'preview_workbench_cleanup',
+    description:
+      'Clasifica los libros de la mesa de trabajo sin modificar archivos ni borrar nada en disco: separa cuáles ya fueron editados y exportados al NAS (isEdited === true && exportedToNas === true, listos para salir de la mesa) frente a cuáles siguen en edición o pendientes de exportar al NAS (permanecen en la mesa).',
+    parameters: {
+      type: 'object',
+      properties: {
+        seriesName: {
+          type: 'string',
+          description: 'Filtro opcional de saga; si se omite evalúa toda la mesa.',
+        },
+      },
+    },
+  },
+  {
+    name: 'clear_completed_from_workbench',
+    description:
+      'Retira de la sesión activa de la mesa únicamente los libros completados (isEdited === true && exportedToNas === true) tras guardar su ficha persistente en userData (edited: true, inNas: true). JAMÁS borra archivos en disco ni en el NAS. Bloqueado si confirmed !== true.',
+    parameters: {
+      type: 'object',
+      properties: {
+        confirmed: {
+          type: 'boolean',
+          description: 'Confirmación explícita obligatoria (true) para proceder.',
+        },
+        seriesName: {
+          type: 'string',
+          description: 'Filtro opcional de saga.',
+        },
+      },
+      required: ['confirmed'],
     },
   },
 ];
@@ -237,6 +341,9 @@ export function buildLightweightLibraryContext(
       bestCandidateCoverHeight: bestCandidate?.height ?? null,
       coverCandidatesCount: proposal?.coverCandidates.length ?? 0,
       approved: Boolean(draft?.approved),
+      isEdited: isBookEditedInWorkbench(book, draft),
+      exportedToNas: Boolean(draft?.exportedToNas),
+      exportedAt: draft?.exportedAt,
       duplicateGroupKey: duplicatesById[book.id]?.groupKey ?? null,
     };
   });
@@ -251,7 +358,19 @@ export interface ToolExecutionContext {
   adapterOptions?: ProviderAdapterOptions;
   searchSources?: SearchSourceConfig[];
   localLibraryConfig?: LocalLibraryAccessConfig;
+  duplicateQuarantineConfig?: DuplicateQuarantineConfig;
+  collectionStore?: PersistentCollectionStore;
   userValidatedOneTimeApproval?: boolean;
+  /** Strictly set only after explicit user confirmation of a previously shown plan */
+  userConfirmedCleanup?: boolean;
+  confirmedPendingCleanupPlan?: SeriesCleanupPlan | null;
+  /** Strictly set only after explicit user confirmation to clear completed books from workbench */
+  userConfirmedWorkbenchCleanup?: boolean;
+  executeCleanupOnDisk?: (
+    request: SeriesCleanupExecuteRequest
+  ) => Promise<SeriesCleanupExecuteResult>;
+  discardedBookIds?: Iterable<string>;
+  discardedFilePaths?: Iterable<string>;
   providerTimeoutMs?: number;
   onToolProgress?: (message: string) => void;
 }
@@ -259,6 +378,10 @@ export interface ToolExecutionContext {
 export interface ToolExecutionOutput {
   actions: AiAppliedToolAction[];
   pendingConfirmation?: AiPendingConfirmation;
+  cleanupPlan?: SeriesCleanupPlan;
+  cleanupExecutedResult?: SeriesCleanupExecuteResult;
+  workbenchCleanupPlan?: WorkbenchCleanupPlan;
+  workbenchCleanupExecutedResult?: ClearCompletedWorkbenchResult;
   summaries: string[];
   catalogResult?: SearchCatalogSourcesResult;
   localScanResult?: ScanLocalLibraryResult;
@@ -266,30 +389,40 @@ export interface ToolExecutionOutput {
   readOnlyToolReports: Array<{ toolName: string; payload: unknown }>;
 }
 
-function rankBookQuality(book: EpubBook, draft?: BookDraft): number {
-  const coverEval = draft?.selectedCover
-    ? scoreCoverCandidate({
-        source: draft.selectedCover.source,
-        width: draft.selectedCover.width,
-        height: draft.selectedCover.height,
-        sizeBytes: draft.selectedCover.sizeBytes ?? null,
-      })
-    : book.cover
-      ? scoreCoverCandidate({
-          source: 'original',
-          width: book.cover.width,
-          height: book.cover.height,
-          sizeBytes: book.cover.sizeBytes,
-        })
-      : { score: -50 };
+/**
+ * Resolves a book ID passed by an LLM tolerantly:
+ * 1. Exact ID match
+ * 2. Exact filename match
+ * 3. Normalized title or filename match (when unique)
+ */
+function resolveBookIdFromModelArg(
+  rawIdentifier: string,
+  bookMap: Map<string, EpubBook>,
+  books: EpubBook[],
+  draftsById: Record<string, BookDraft>
+): string | null {
+  const trimmed = rawIdentifier.trim();
+  if (!trimmed) return null;
+  if (bookMap.has(trimmed)) return trimmed;
 
-  const sizeScore = Math.min(30, Math.round(book.fileSizeBytes / (100 * 1024)));
-  const metadataBonus =
-    ((draft?.description || book.description).trim().length > 40 ? 8 : 0) +
-    ((draft?.isbn || book.isbn).trim().length >= 10 ? 5 : 0) +
-    (book.epubVersion === '3.0' ? 4 : 0);
+  const lower = trimmed.toLowerCase();
+  const byFileName = books.filter((b) => b.fileName.toLowerCase() === lower);
+  if (byFileName.length === 1) return byFileName[0].id;
 
-  return coverEval.score + sizeScore + metadataBonus;
+  const norm = normalizeCanonicalText(trimmed);
+  if (!norm) return null;
+
+  const byTitle = books.filter((b) => {
+    const draftTitle = draftsById[b.id]?.title || '';
+    return (
+      normalizeCanonicalText(draftTitle) === norm ||
+      normalizeCanonicalText(b.title) === norm ||
+      normalizeCanonicalText(b.fileName.replace(/\.epub$/i, '')) === norm
+    );
+  });
+  if (byTitle.length === 1) return byTitle[0].id;
+
+  return null;
 }
 
 /**
@@ -306,11 +439,31 @@ export async function executeLibraryToolCalls(
   const actions: AiAppliedToolAction[] = [];
   const summaries: string[] = [];
   let pendingConfirmation: AiPendingConfirmation | undefined;
+  let cleanupPlan: SeriesCleanupPlan | undefined;
+  let cleanupExecutedResult: SeriesCleanupExecuteResult | undefined;
+  let workbenchCleanupPlan: WorkbenchCleanupPlan | undefined;
+  let workbenchCleanupExecutedResult: ClearCompletedWorkbenchResult | undefined;
   let catalogResult: SearchCatalogSourcesResult | undefined;
   let localScanResult: ScanLocalLibraryResult | undefined;
   const readOnlyToolReports: Array<{ toolName: string; payload: unknown }> = [];
 
-  const bookMap = new Map(context.books.map((b) => [b.id, b]));
+  const discardedIdSet = new Set<string>(context.discardedBookIds ?? []);
+  const discardedPathSet = new Set<string>(
+    Array.from(context.discardedFilePaths ?? []).map((p) => path.resolve(p).toLowerCase())
+  );
+  const duplicatesBaseDir = context.duplicateQuarantineConfig?.baseDir?.trim() || '';
+
+  const activeBooks = context.books.filter((b) => {
+    if (discardedIdSet.has(b.id)) return false;
+    if (b.filePath) {
+      const resolved = path.resolve(b.filePath);
+      if (discardedPathSet.has(resolved.toLowerCase())) return false;
+      if (duplicatesBaseDir && isPathInsideDirectory(resolved, duplicatesBaseDir)) return false;
+    }
+    return true;
+  });
+
+  const bookMap = new Map(activeBooks.map((b) => [b.id, b]));
 
   for (const call of toolCalls) {
     if (call.name === 'auto_optimize_books') {
@@ -350,8 +503,9 @@ export async function executeLibraryToolCalls(
       for (const item of rawUpdates) {
         if (!item || typeof item !== 'object') continue;
         const rec = item as Record<string, unknown>;
-        const bookId = typeof rec.bookId === 'string' ? rec.bookId.trim() : '';
-        if (!bookId || !bookMap.has(bookId)) continue;
+        const rawBookId = typeof rec.bookId === 'string' ? rec.bookId.trim() : '';
+        const bookId = resolveBookIdFromModelArg(rawBookId, bookMap, activeBooks, context.draftsById);
+        if (!bookId) continue;
 
         const clean: AiMetadataUpdateItem = { bookId };
         if (typeof rec.title === 'string' && rec.title.trim()) clean.title = rec.title.trim();
@@ -385,13 +539,16 @@ export async function executeLibraryToolCalls(
     if (call.name === 'select_best_covers') {
       const requestedIds = Array.isArray(call.arguments.bookIds)
         ? new Set(
-            call.arguments.bookIds.filter((id): id is string => typeof id === 'string')
+            call.arguments.bookIds
+              .filter((id): id is string => typeof id === 'string')
+              .map((id) => resolveBookIdFromModelArg(id, bookMap, activeBooks, context.draftsById))
+              .filter((id): id is string => Boolean(id))
           )
         : null;
 
       const targets = requestedIds
-        ? context.books.filter((b) => requestedIds.has(b.id))
-        : context.books;
+        ? activeBooks.filter((b) => requestedIds.has(b.id))
+        : activeBooks;
 
       const coverSelections: Array<{ bookId: string; cover: SelectedCoverDraft }> = [];
       for (const book of targets) {
@@ -421,80 +578,159 @@ export async function executeLibraryToolCalls(
       continue;
     }
 
-    if (call.name === 'discard_duplicates') {
-      const duplicates = detectDuplicateBooks(
-        context.books,
-        context.draftsById,
-        context.proposalsById
-      );
-      const groups = new Map<string, EpubBook[]>();
-      for (const book of context.books) {
-        const dup = duplicates[book.id];
-        if (!dup) continue;
-        const list = groups.get(dup.groupKey) ?? [];
-        list.push(book);
-        groups.set(dup.groupKey, list);
+    if (call.name === 'analyze_series_cleanup' || call.name === 'discard_duplicates') {
+      if (activeBooks.length === 0) {
+        summaries.push('No hay libros cargados en la mesa de edición para analizar.');
+        continue;
       }
 
-      const discardBookIds: string[] = [];
-      const keptBookIds: string[] = [];
-      const details: string[] = [];
+      const seriesName =
+        typeof call.arguments.seriesName === 'string' ? call.arguments.seriesName.trim() : undefined;
+      const orderMode =
+        call.arguments.orderMode === 'chronological' ? 'chronological' : 'publication';
 
-      for (const groupBooks of groups.values()) {
-        if (groupBooks.length < 2) continue;
-        const ranked = [...groupBooks].sort(
-          (a, b) =>
-            rankBookQuality(b, context.draftsById[b.id]) -
-            rankBookQuality(a, context.draftsById[a.id])
-        );
-        const keep = ranked[0];
-        keptBookIds.push(keep.id);
-        for (const drop of ranked.slice(1)) {
-          discardBookIds.push(drop.id);
-          const keepTitle = context.draftsById[keep.id]?.title || keep.title;
-          details.push(
-            `Descartar «${drop.fileName}» (${Math.round(drop.fileSizeBytes / 1024)} KB) y conservar «${keepTitle}» (${Math.round(keep.fileSizeBytes / 1024)} KB).`
-          );
-        }
+      context.onToolProgress?.('Analizando duplicados por obra canónica y orden oficial…');
+      const plan = await analyzeSeriesCleanup({
+        seriesName,
+        orderMode,
+        books: activeBooks,
+        draftsById: context.draftsById,
+        proposalsById: context.proposalsById,
+        quarantineConfig: context.duplicateQuarantineConfig,
+      });
+
+      if (call.name === 'discard_duplicates' && plan.discardItems.length === 0) {
+        summaries.push('No se detectaron libros duplicados ni copias dañadas para apartar en la mesa actual.');
+        continue;
       }
 
-      if (discardBookIds.length === 0) {
-        summaries.push('No se detectaron libros duplicados para descartar en la mesa actual.');
-      } else {
-        pendingConfirmation = {
-          id: `confirm_dup_${Date.now()}`,
-          toolName: 'discard_duplicates',
-          title: 'Confirmar descarte de duplicados',
-          summary: `Se quitarán de la mesa ${discardBookIds.length} ${discardBookIds.length === 1 ? 'copia duplicada de menor calidad' : 'copias duplicadas de menor calidad'} (no borra archivos del disco).`,
-          details,
-          payload: {
-            strategy: 'keep_best_quality',
-            discardBookIds,
-            keptBookIds,
-          },
-          status: 'pending',
-        };
+      cleanupPlan = plan;
+      const discardBookIds = plan.discardItems.map((d) => d.bookId);
+      const keptBookIds = plan.keepItems.map((k) => k.bookId);
+      const details = [
+        ...plan.keepItems.slice(0, 5).map(
+          (k, idx) =>
+            `Conservar #${k.seriesIndex || idx + 1}: «${k.cleanTitle}» (${k.fileName})`
+        ),
+        ...plan.discardItems.slice(0, 5).map(
+          (d) => `Apartar «${d.fileName}»: ${d.reason}`
+        ),
+      ];
+
+      pendingConfirmation = {
+        id: plan.planId,
+        toolName: call.name === 'discard_duplicates' ? 'discard_duplicates' : 'analyze_series_cleanup',
+        title:
+          plan.discardItems.length > 0
+            ? `Limpiar y ordenar «${plan.seriesName}»`
+            : `Ordenar saga «${plan.seriesName}»`,
+        summary:
+          plan.discardItems.length > 0
+            ? `Se conservarán y ordenarán ${plan.keepItems.length} ${plan.keepItems.length === 1 ? 'libro' : 'libros'} y se apartarán ${plan.discardItems.length} ${plan.discardItems.length === 1 ? 'duplicado o copia dañada' : 'duplicados o copias dañadas'}.`
+            : `Se ordenarán ${plan.keepItems.length} ${plan.keepItems.length === 1 ? 'libro' : 'libros'} con títulos limpios y mejores portadas (sin duplicados por apartar).`,
+        details,
+        payload: {
+          strategy: 'keep_best_quality',
+          discardBookIds,
+          keptBookIds,
+          cleanupPlan: plan,
+        },
+        status: 'pending',
+      };
+
+      summaries.push(plan.confirmationQuestion);
+      continue;
+    }
+
+    if (call.name === 'execute_series_cleanup') {
+      if (
+        context.userConfirmedCleanup !== true ||
+        !context.confirmedPendingCleanupPlan
+      ) {
         summaries.push(
-          `Preparé la tarjeta de confirmación para descartar ${discardBookIds.length} duplicado(s) y conservar las copias de mayor calidad.`
+          'Ejecución bloqueada: primero debo mostrarte el plan con `analyze_series_cleanup` y esperar tu confirmación explícita antes de mover o apartar archivos.'
         );
+        continue;
       }
+
+      const plan = context.confirmedPendingCleanupPlan;
+      const requestedMode = call.arguments.destinationMode;
+      const destinationMode: DuplicateDestinationMode =
+        requestedMode === 'trash' || requestedMode === 'folder'
+          ? requestedMode
+          : plan.suggestedDestinationMode;
+
+      const execRunner =
+        context.executeCleanupOnDisk ??
+        ((req: SeriesCleanupExecuteRequest) =>
+          executeSeriesCleanupOnDisk(req, {
+            defaultBaseDir: context.duplicateQuarantineConfig?.baseDir,
+          }));
+
+      const execResult = await execRunner({
+        planId: plan.planId,
+        confirmedByUser: true,
+        seriesName: plan.seriesName,
+        destinationMode,
+        baseDir:
+          context.duplicateQuarantineConfig?.baseDir || plan.suggestedBaseDir,
+        discardBooks: plan.discardItems.map((d) => ({
+          bookId: d.bookId,
+          filePath: d.filePath,
+          fileName: d.fileName,
+        })),
+        keepBookIds: plan.keepItems.map((k) => k.bookId),
+      });
+
+      cleanupExecutedResult = execResult;
+      if (execResult.ok || execResult.discardedBookIds.length > 0 || execResult.orderedCount > 0) {
+        for (const id of execResult.discardedBookIds) discardedIdSet.add(id);
+        for (const p of execResult.discardedFilePaths) {
+          discardedPathSet.add(path.resolve(p).toLowerCase());
+        }
+        actions.push({
+          toolName: 'execute_series_cleanup',
+          summary: execResult.summary,
+          orderedBookIds: plan.orderedBookIds,
+          updatedDraftsById: plan.updatedDraftsById,
+          discardedBookIds: execResult.discardedBookIds,
+          cleanupResult: execResult,
+        });
+      }
+      summaries.push(execResult.summary);
       continue;
     }
 
     if (call.name === 'prepare_nas_export') {
       const requestedIds = Array.isArray(call.arguments.bookIds)
-        ? call.arguments.bookIds.filter((id): id is string => typeof id === 'string' && bookMap.has(id))
+        ? call.arguments.bookIds
+            .filter((id): id is string => typeof id === 'string')
+            .map((id) => resolveBookIdFromModelArg(id, bookMap, activeBooks, context.draftsById))
+            .filter((id): id is string => typeof id === 'string' && id.length > 0 && !discardedIdSet.has(id))
         : [];
-      const approvedIds = context.books
-        .filter((b) => context.draftsById[b.id]?.approved)
+      const approvedIds = activeBooks
+        .filter((b) => !discardedIdSet.has(b.id) && context.draftsById[b.id]?.approved)
         .map((b) => b.id);
 
-      const targetIds =
+      const candidateIds =
         requestedIds.length > 0
           ? requestedIds
           : approvedIds.length > 0
             ? approvedIds
-            : context.books.map((b) => b.id);
+            : activeBooks.filter((b) => !discardedIdSet.has(b.id)).map((b) => b.id);
+
+      // Strictly exclude any book marked discarded or residing inside the duplicates quarantine folder
+      const targetIds = candidateIds.filter((id) => {
+        if (discardedIdSet.has(id)) return false;
+        const book = bookMap.get(id);
+        if (!book) return false;
+        if (book.filePath) {
+          const resolved = path.resolve(book.filePath);
+          if (discardedPathSet.has(resolved.toLowerCase())) return false;
+          if (duplicatesBaseDir && isPathInsideDirectory(resolved, duplicatesBaseDir)) return false;
+        }
+        return true;
+      });
 
       const destinationPath =
         typeof call.arguments.destinationPath === 'string' &&
@@ -503,7 +739,7 @@ export async function executeLibraryToolCalls(
           : context.defaultDestinationPath || '(ruta NAS configurada en Ajustes)';
 
       if (targetIds.length === 0) {
-        summaries.push('No hay libros cargados para preparar el envío al NAS.');
+        summaries.push('No hay libros válidos (no descartados) para preparar el envío al NAS.');
       } else {
         const previewTitles = targetIds.slice(0, 5).map((id) => {
           const b = bookMap.get(id)!;
@@ -517,7 +753,7 @@ export async function executeLibraryToolCalls(
           id: `confirm_export_${Date.now()}`,
           toolName: 'prepare_nas_export',
           title: 'Confirmar exportación al NAS',
-          summary: `Listo para preparar y abrir la exportación de ${targetIds.length} ${targetIds.length === 1 ? 'libro' : 'libros'} hacia ${destinationPath}.`,
+          summary: `Listo para preparar y abrir la exportación de ${targetIds.length} ${targetIds.length === 1 ? 'libro' : 'libros'} hacia ${destinationPath} (duplicados descartados excluidos).`,
           details: previewTitles,
           payload: {
             bookIds: targetIds,
@@ -584,6 +820,7 @@ export async function executeLibraryToolCalls(
           config: localConfig,
           // Strictly bound to explicit UI approval, never LLM tool arguments
           userValidatedOneTimeApproval: context.userValidatedOneTimeApproval === true,
+          collectionStore: context.collectionStore,
         }
       );
       readOnlyToolReports.push({
@@ -609,6 +846,79 @@ export async function executeLibraryToolCalls(
             'La carpeta o NAS configurado no está accesible en este momento.'
         );
       }
+      continue;
+    }
+
+    if (call.name === 'preview_workbench_cleanup') {
+      const seriesName =
+        typeof call.arguments.seriesName === 'string' && call.arguments.seriesName.trim()
+          ? call.arguments.seriesName.trim()
+          : undefined;
+
+      const plan = previewWorkbenchCleanup({
+        books: activeBooks,
+        draftsById: context.draftsById,
+        seriesName,
+      });
+      workbenchCleanupPlan = plan;
+
+      if (plan.completedToClear.length > 0) {
+        const details = [
+          ...plan.completedToClear.slice(0, 4).map(
+            (item) => `Salen de la mesa (editado y en NAS): «${item.title}»`
+          ),
+          ...plan.remainingOnWorkbench.slice(0, 4).map(
+            (item) => `Se queda en la mesa (${item.statusReason}): «${item.title}»`
+          ),
+        ];
+        pendingConfirmation = {
+          id: plan.planId,
+          toolName: 'preview_workbench_cleanup',
+          title: 'Retirar libros completados de la mesa',
+          summary: `Salen ${plan.completedToClear.length} libro(s) ya editados y exportados al NAS; se quedan ${plan.remainingOnWorkbench.length} pendiente(s). No se borra ningún archivo en disco.`,
+          details,
+          payload: {
+            bookIds: plan.completedToClear.map((c) => c.bookId),
+            keptBookIds: plan.remainingOnWorkbench.map((r) => r.bookId),
+            workbenchCleanupPlan: plan,
+          },
+          status: 'pending',
+        };
+      }
+      summaries.push(plan.confirmationQuestion);
+      continue;
+    }
+
+    if (call.name === 'clear_completed_from_workbench') {
+      const seriesName =
+        typeof call.arguments.seriesName === 'string' && call.arguments.seriesName.trim()
+          ? call.arguments.seriesName.trim()
+          : undefined;
+      const argConfirmed = call.arguments.confirmed === true;
+      const isConfirmed =
+        context.userConfirmedWorkbenchCleanup !== undefined
+          ? context.userConfirmedWorkbenchCleanup === true && argConfirmed
+          : argConfirmed;
+
+      const clearResult = clearCompletedFromWorkbench({
+        confirmed: isConfirmed,
+        books: activeBooks,
+        draftsById: context.draftsById,
+        seriesName,
+        collectionStore: context.collectionStore,
+      });
+
+      workbenchCleanupExecutedResult = clearResult;
+      if (clearResult.ok && clearResult.clearedBookIds.length > 0) {
+        actions.push({
+          toolName: 'clear_completed_from_workbench',
+          summary: clearResult.summary,
+          clearedCompletedBookIds: clearResult.clearedBookIds,
+          workbenchCleanupResult: clearResult,
+        });
+      }
+      summaries.push(clearResult.summary);
+      continue;
     }
   }
 
@@ -626,6 +936,9 @@ export async function executeLibraryToolCalls(
         tableSummaries
       );
     } else if (context.books.length > 0) {
+      const persistentMatches = context.collectionStore
+        ? context.collectionStore.searchMatches(catalogResult.query)
+        : [];
       const tableSummaries = context.books.map((b) => ({
         title: context.draftsById[b.id]?.title || b.title,
         series: context.draftsById[b.id]?.series ?? b.series,
@@ -633,9 +946,15 @@ export async function executeLibraryToolCalls(
       }));
       crossReferencedCatalog = crossReferenceCatalogWithLocal(
         catalogResult.items,
-        [],
+        persistentMatches,
         tableSummaries
       );
+    } else if (context.collectionStore) {
+      const persistentMatches = context.collectionStore.searchMatches(catalogResult.query);
+      crossReferencedCatalog =
+        persistentMatches.length > 0
+          ? crossReferenceCatalogWithLocal(catalogResult.items, persistentMatches, [])
+          : catalogResult.items;
     } else {
       crossReferencedCatalog = catalogResult.items;
     }
@@ -644,6 +963,10 @@ export async function executeLibraryToolCalls(
   return {
     actions,
     pendingConfirmation,
+    cleanupPlan,
+    cleanupExecutedResult,
+    workbenchCleanupPlan,
+    workbenchCleanupExecutedResult,
     summaries,
     catalogResult,
     localScanResult,

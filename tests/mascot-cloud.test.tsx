@@ -533,3 +533,388 @@ test('Sleeping state renders cleanly with Zzz overlay, direct Settings CTA, loca
     await dom.cleanup();
   }
 });
+
+test('SeriesCleanupConfirmationCard renders 15px interactive saga cleanup plan, supports swapping kept edition, destination toggle, confirmation, and Open Duplicates Folder button', async () => {
+  const dom = await setupDom();
+  let capturedConfirmOptions: {
+    destinationMode: string;
+    baseDir?: string;
+    finalKeepIds: string[];
+    finalDiscardIds: string[];
+  } | null = null;
+  let openedFolderPath = '';
+
+  const samplePlan = {
+    planId: 'plan-got-ui-1',
+    seriesName: 'Canción de hielo y fuego',
+    sagaFolderName: 'Canción de hielo y fuego duplicados',
+    orderMode: 'publication' as const,
+    keepItems: [
+      {
+        bookId: 'got-ed-1',
+        fileName: 'Juego de tronos (Ilustrada).epub',
+        filePath: '/tmp/Juego de tronos (Ilustrada).epub',
+        originalTitle: 'Juego de tronos [Edición Ilustrada]',
+        cleanTitle: 'Juego de tronos',
+        author: 'George R. R. Martin',
+        series: 'Canción de hielo y fuego',
+        seriesIndex: '1',
+        canonicalKey: 'juego de tronos',
+        groupKey: 'grp-got-1',
+        coverSummary: '1050 × 1580',
+        fileSizeKb: 1200,
+        qualityScore: 95,
+      },
+      {
+        bookId: 'cok-ed-1',
+        fileName: 'Choque de reyes.epub',
+        filePath: '/tmp/Choque de reyes.epub',
+        originalTitle: 'Choque de reyes',
+        cleanTitle: 'Choque de reyes',
+        author: 'George R. R. Martin',
+        series: 'Canción de hielo y fuego',
+        seriesIndex: '2',
+        canonicalKey: 'choque de reyes',
+        groupKey: null,
+        coverSummary: '1000 × 1500',
+        fileSizeKb: 980,
+        qualityScore: 90,
+      },
+    ],
+    discardItems: [
+      {
+        bookId: 'got-ed-2',
+        fileName: 'Juego de tronos (Bolsillo).epub',
+        filePath: '/tmp/Juego de tronos (Bolsillo).epub',
+        title: 'Juego de tronos (Bolsillo)',
+        author: 'George R. R. Martin',
+        series: 'Canción de hielo y fuego',
+        seriesIndex: '1',
+        canonicalKey: 'juego de tronos',
+        groupKey: 'grp-got-1',
+        duplicateOfBookId: 'got-ed-1',
+        duplicateOfTitle: 'Juego de tronos',
+        reason: 'Edición duplicada con menor resolución de portada',
+        isDamaged: false,
+        coverSummary: '500 × 750',
+        fileSizeKb: 550,
+        qualityScore: 68,
+      },
+    ],
+    splitVolumeWarnings: ['Se detectaron tomos partidos legítimos: Tormenta de espadas I y II.'],
+    orderedBookIds: ['got-ed-1', 'cok-ed-1'],
+    updatedDraftsById: {},
+    suggestedDestinationMode: 'folder' as const,
+    suggestedBaseDir: '/tmp/duplicados-base',
+    confirmationQuestion: '¿Quieres mover los duplicados y ordenar la saga en su orden correspondiente?',
+    createdAt: '2026-01-01T00:00:00.000Z',
+  };
+
+  try {
+    await act(async () => {
+      dom.root.render(
+        <AssistantCloud
+          isOpen={true}
+          mode="librarian"
+          mascotState="sorting_books"
+          mascotVisible={true}
+          mascotSize="medium"
+          aiSettings={BASE_AI_SETTINGS}
+          isConfigured={true}
+          messages={[
+            {
+              id: 'msg-cleanup-1',
+              role: 'assistant',
+              content:
+                'Revisé **Canción de hielo y fuego**. ¿Quieres mover los duplicados y ordenar la saga en su orden correspondiente?',
+              mode: 'librarian',
+              timestamp: '2026-01-01T00:00:00.000Z',
+              pendingConfirmation: {
+                id: 'conf-cleanup-1',
+                toolName: 'analyze_series_cleanup',
+                title: 'Confirmar orden y limpieza de «Canción de hielo y fuego»',
+                summary: samplePlan.confirmationQuestion,
+                details: [],
+                payload: {
+                  cleanupPlan: samplePlan,
+                },
+                status: 'pending',
+              },
+            },
+          ]}
+          isThinking={false}
+          lastError={null}
+          proactiveSuggestions={[]}
+          duplicateQuarantineConfig={{
+            mode: 'folder',
+            baseDir: '/tmp/duplicados-base',
+            updatedAt: '',
+          }}
+          onSendMessage={() => {}}
+          onRunAutoOptimize={() => {}}
+          onConfirmAction={() => {}}
+          onConfirmSeriesCleanup={(_msgId, _conf, options) => {
+            capturedConfirmOptions = {
+              destinationMode: options.destinationMode,
+              baseDir: options.baseDir,
+              finalKeepIds: options.finalKeepItems.map((k) => k.bookId),
+              finalDiscardIds: options.finalDiscardItems.map((d) => d.bookId),
+            };
+          }}
+          onCancelAction={() => {}}
+          onOpenLocalFolder={(folderPath) => {
+            openedFolderPath = folderPath;
+          }}
+          onDismissError={() => {}}
+          onResetChat={() => {}}
+          onOpenAiSettings={() => {}}
+          onClose={() => {}}
+        />
+      );
+    });
+
+    const card = dom.document.querySelector('[data-testid="series-cleanup-confirmation-card"]');
+    assert.ok(card, 'SeriesCleanupConfirmationCard must render');
+    assert.ok(card.className.includes('text-[15px]'), 'Card must use 15px base typography');
+    assert.ok(card.textContent?.includes('#1'));
+    assert.ok(card.textContent?.includes('#2'));
+    assert.ok(card.textContent?.includes('Juego de tronos (Bolsillo).epub'));
+    assert.ok(card.textContent?.includes('Tormenta de espadas I y II'));
+
+    // Click "Conservar esta copia" to swap got-ed-2 into keepItems and got-ed-1 into discardItems
+    const swapBtn = Array.from(card.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Conservar esta copia')
+    );
+    assert.ok(swapBtn, 'Swap edition button should exist');
+    await act(async () => {
+      swapBtn.click();
+    });
+
+    // Click confirm button
+    const confirmBtn = dom.document.querySelector(
+      '[data-testid="confirm-series-cleanup-btn"]'
+    ) as HTMLButtonElement | null;
+    assert.ok(confirmBtn);
+    await act(async () => {
+      confirmBtn.click();
+    });
+
+    assert.ok(capturedConfirmOptions);
+    const confirmedOpts = capturedConfirmOptions as {
+      destinationMode: string;
+      baseDir?: string;
+      finalKeepIds: string[];
+      finalDiscardIds: string[];
+    };
+    assert.deepEqual(confirmedOpts.finalKeepIds, ['got-ed-2', 'cok-ed-1']);
+    assert.deepEqual(confirmedOpts.finalDiscardIds, ['got-ed-1']);
+    assert.equal(confirmedOpts.destinationMode, 'folder');
+
+    // Re-render in confirmed state and verify "Abrir carpeta de duplicados" button triggers onOpenLocalFolder
+    await act(async () => {
+      dom.root.render(
+        <AssistantCloud
+          isOpen={true}
+          mode="librarian"
+          mascotState="sorting_books"
+          mascotVisible={true}
+          mascotSize="medium"
+          aiSettings={BASE_AI_SETTINGS}
+          isConfigured={true}
+          messages={[
+            {
+              id: 'msg-cleanup-1',
+              role: 'assistant',
+              content: 'Listo.',
+              mode: 'librarian',
+              timestamp: '2026-01-01T00:00:00.000Z',
+              pendingConfirmation: {
+                id: 'conf-cleanup-1',
+                toolName: 'analyze_series_cleanup',
+                title: 'Confirmar orden y limpieza de «Canción de hielo y fuego»',
+                summary: samplePlan.confirmationQuestion,
+                details: [],
+                payload: {
+                  cleanupPlan: samplePlan,
+                },
+                status: 'confirmed',
+                executionResult: {
+                  ok: true,
+                  planId: samplePlan.planId,
+                  seriesName: samplePlan.seriesName,
+                  destinationMode: 'folder',
+                  targetFolderPath: '/tmp/duplicados-base/Canción de hielo y fuego duplicados',
+                  orderedCount: 2,
+                  discardedCount: 1,
+                  discardedBookIds: ['got-ed-1'],
+                  discardedFilePaths: ['/tmp/Juego de tronos (Ilustrada).epub'],
+                  movedFiles: [],
+                  failedFiles: [],
+                  summary: 'Listo: 2 libros ordenados y 1 duplicado apartado.',
+                },
+              },
+            },
+          ]}
+          isThinking={false}
+          lastError={null}
+          proactiveSuggestions={[]}
+          onSendMessage={() => {}}
+          onRunAutoOptimize={() => {}}
+          onConfirmAction={() => {}}
+          onCancelAction={() => {}}
+          onOpenLocalFolder={(folderPath) => {
+            openedFolderPath = folderPath;
+          }}
+          onDismissError={() => {}}
+          onResetChat={() => {}}
+          onOpenAiSettings={() => {}}
+          onClose={() => {}}
+        />
+      );
+    });
+
+    const openFolderBtn = Array.from(dom.document.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Abrir carpeta de duplicados')
+    );
+    assert.ok(openFolderBtn, 'Abrir carpeta de duplicados button must appear when confirmed');
+    await act(async () => {
+      openFolderBtn.click();
+    });
+    assert.equal(openedFolderPath, '/tmp/duplicados-base/Canción de hielo y fuego duplicados');
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+test('Prompt 8B: WorkbenchCleanupConfirmationCard renders books leaving vs staying on workbench and handles "Sí, limpiar y dejar pendientes" and "Mantener todo en la mesa" buttons', async () => {
+  const dom = await setupDom();
+  let confirmedMessageId = '';
+  let cancelledMessageId = '';
+
+  const sampleWorkbenchPlan = {
+    planId: 'wb-plan-1',
+    completedToClear: [
+      {
+        bookId: 'storm-1',
+        fileName: 'camino-reyes.epub',
+        title: 'El camino de los reyes',
+        author: 'Brandon Sanderson',
+        series: 'El Archivo de las Tormentas',
+        seriesIndex: '1',
+        isEdited: true,
+        exportedToNas: true,
+        exportedAt: '2026-11-30T15:00:00.000Z',
+        statusReason: 'Editado y exportado al NAS (guardado en tu colección)',
+      },
+    ],
+    remainingOnWorkbench: [
+      {
+        bookId: 'mist-1',
+        fileName: 'imperio-final.epub',
+        title: 'El Imperio Final',
+        author: 'Brandon Sanderson',
+        series: 'Nacidos de la Bruma',
+        seriesIndex: '1',
+        isEdited: true,
+        exportedToNas: false,
+        statusReason: 'Editado en la mesa pero pendiente de exportar al NAS',
+      },
+    ],
+    confirmationQuestion:
+      'Terminamos con El Archivo de las Tormentas y ya está en tu NAS. ¿Quieres limpiar la mesa de trabajo y dejar solamente las sagas y libros pendientes?',
+    createdAt: '2026-11-30T15:01:00.000Z',
+  };
+
+  try {
+    await act(async () => {
+      dom.root.render(
+        <AssistantCloud
+          isOpen={true}
+          mode="librarian"
+          mascotState="sorting_books"
+          mascotVisible={true}
+          mascotSize="medium"
+          aiSettings={BASE_AI_SETTINGS}
+          isConfigured={true}
+          messages={[
+            {
+              id: 'msg-wb-1',
+              role: 'assistant',
+              content: sampleWorkbenchPlan.confirmationQuestion,
+              mode: 'librarian',
+              timestamp: '2026-11-30T15:01:00.000Z',
+              pendingConfirmation: {
+                id: 'conf-wb-1',
+                toolName: 'preview_workbench_cleanup',
+                title: 'Despejar mesa de trabajo (1 completado)',
+                summary: sampleWorkbenchPlan.confirmationQuestion,
+                details: [],
+                payload: {
+                  workbenchCleanupPlan: sampleWorkbenchPlan,
+                },
+                status: 'pending',
+              },
+            },
+          ]}
+          isThinking={false}
+          lastError={null}
+          proactiveSuggestions={[]}
+          onSendMessage={() => {}}
+          onRunAutoOptimize={() => {}}
+          onConfirmAction={(msgId) => {
+            confirmedMessageId = msgId;
+          }}
+          onCancelAction={(msgId) => {
+            cancelledMessageId = msgId;
+          }}
+          onDismissError={() => {}}
+          onResetChat={() => {}}
+          onOpenAiSettings={() => {}}
+          onClose={() => {}}
+        />
+      );
+    });
+
+    const novaBubble = dom.document.querySelector('[data-testid="assistant-msg-nova"]');
+    assert.ok(novaBubble, 'Proactive Nova bubble must render');
+    assert.ok(
+      novaBubble.className.includes('text-[15px]') && novaBubble.className.includes('font-semibold'),
+      'Proactive Nova bubble must use 15px font-semibold typography'
+    );
+    assert.ok(
+      novaBubble.textContent?.includes(
+        'Terminamos con El Archivo de las Tormentas y ya está en tu NAS. ¿Quieres limpiar la mesa de trabajo y dejar solamente las sagas y libros pendientes?'
+      )
+    );
+
+    const card = dom.document.querySelector('[data-testid="workbench-cleanup-confirmation-card"]');
+    assert.ok(card, 'WorkbenchCleanupConfirmationCard must render');
+    assert.ok(card.textContent?.includes('El camino de los reyes'));
+    assert.ok(card.textContent?.includes('El Imperio Final'));
+
+    const confirmBtn = dom.document.querySelector(
+      '[data-testid="confirm-workbench-cleanup-btn"]'
+    ) as HTMLButtonElement | null;
+    const cancelBtn = dom.document.querySelector(
+      '[data-testid="cancel-workbench-cleanup-btn"]'
+    ) as HTMLButtonElement | null;
+    assert.ok(confirmBtn, 'Confirm button must exist');
+    assert.ok(cancelBtn, 'Cancel button must exist');
+    assert.ok(confirmBtn.textContent?.includes('Sí, limpiar y dejar pendientes'));
+    assert.ok(cancelBtn.textContent?.includes('Mantener todo en la mesa'));
+
+    await act(async () => {
+      confirmBtn.click();
+    });
+    assert.equal(confirmedMessageId, 'msg-wb-1');
+
+    await act(async () => {
+      cancelBtn.click();
+    });
+    assert.equal(cancelledMessageId, 'msg-wb-1');
+  } finally {
+    await dom.cleanup();
+  }
+});
+
+

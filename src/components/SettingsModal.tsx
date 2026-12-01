@@ -32,6 +32,8 @@ import type {
   AppSettings,
   CanonicalAlias,
   DirectoryAccessResult,
+  DuplicateDestinationMode,
+  DuplicateQuarantineConfig,
   LocalLibraryAccessConfig,
   LocalLibraryPermission,
   MascotBackgroundMode,
@@ -56,6 +58,7 @@ interface SettingsModalProps {
   aiSettings: AiSettingsView;
   mascotPrefs: MascotPreferences;
   localLibraryAccess?: LocalLibraryAccessConfig;
+  duplicateQuarantineConfig?: DuplicateQuarantineConfig;
   initialTab?: SettingsModalTab;
   onSaveSettings: (partial: Partial<AppSettings>) => Promise<AppSettings>;
   onUpsertAuthorAlias: (variant: string, canonical: string) => Promise<void>;
@@ -77,6 +80,11 @@ interface SettingsModalProps {
     mode?: 'directory' | 'sqlite'
   ) => Promise<LocalLibraryAccessConfig | null>;
   onRevokeLocalLibraryAccess?: () => Promise<LocalLibraryAccessConfig>;
+  onSaveDuplicateQuarantineConfig?: (partial: {
+    mode?: DuplicateDestinationMode;
+    baseDir?: string;
+  }) => Promise<DuplicateQuarantineConfig>;
+  onPickDuplicateBaseDir?: () => Promise<DuplicateQuarantineConfig | null>;
   onClose: () => void;
 }
 
@@ -120,6 +128,7 @@ export function SettingsModal({
   aiSettings,
   mascotPrefs,
   localLibraryAccess,
+  duplicateQuarantineConfig,
   initialTab = 'paths',
   onSaveSettings,
   onUpsertAuthorAlias,
@@ -136,6 +145,8 @@ export function SettingsModal({
   onSaveLocalLibraryAccess,
   onPickLocalLibraryTarget,
   onRevokeLocalLibraryAccess,
+  onSaveDuplicateQuarantineConfig,
+  onPickDuplicateBaseDir,
   onClose,
 }: SettingsModalProps) {
   const [activeTab, setActiveTab] = useState<SettingsModalTab>(initialTab);
@@ -754,6 +765,103 @@ export function SettingsModal({
                       </div>
                     </div>
                   )}
+                </div>
+              )}
+
+              {/* Prompt 7: Duplicates Quarantine & Safe Destination (100% local in userData) */}
+              {duplicateQuarantineConfig && (
+                <div
+                  className="space-y-3 rounded-xl border border-[#DFC9A4] bg-[#FCF7EC] p-4 dark:border-[#5D4827] dark:bg-[#231B11]"
+                  data-testid="duplicates-quarantine-settings"
+                >
+                  <div className="flex items-start gap-2">
+                    <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[#9A5B13] dark:text-[#F0C178]" />
+                    <div>
+                      <p className="text-xs font-semibold text-[#5E3409] dark:text-[#F5CF92]">
+                        Duplicados y cuarentena segura (solo local en tu equipo)
+                      </p>
+                      <p className="mt-0.5 text-[11px] text-[#7A5428] dark:text-[#D5BC96]">
+                        Los archivos apartados como duplicados se guardan únicamente en tu ruta local de userData (o se envían a la Papelera) y quedan excluidos automáticamente de cualquier envío al NAS.
+                      </p>
+                    </div>
+                  </div>
+
+                  {onSaveDuplicateQuarantineConfig && (
+                    <div className="space-y-1.5">
+                      <span className="block text-[11px] font-semibold text-[#5E3409] dark:text-[#F5CF92]">
+                        Destino al confirmar limpieza de duplicados
+                      </span>
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void onSaveDuplicateQuarantineConfig({ mode: 'folder' })
+                          }
+                          className={`rounded-lg border px-3 py-2 text-left text-xs transition-colors ${
+                            duplicateQuarantineConfig.mode === 'folder'
+                              ? 'border-[#1F4E43] bg-[#EAF2EF] font-semibold text-[#1F4E43] dark:border-[#5AB39C] dark:bg-[#1B332C] dark:text-[#86D5BE]'
+                              : 'border-[#DFC9A4] bg-white/80 text-[#6B4A23] hover:bg-[#F5E9D0] dark:border-[#523E21] dark:bg-[#1B150E] dark:text-[#D1B892]'
+                          }`}
+                        >
+                          Carpeta «&lt;Saga&gt; duplicados» (recomendado)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void onSaveDuplicateQuarantineConfig({ mode: 'trash' })
+                          }
+                          className={`rounded-lg border px-3 py-2 text-left text-xs transition-colors ${
+                            duplicateQuarantineConfig.mode === 'trash'
+                              ? 'border-[#9A3412] bg-[#FEF0E6] font-semibold text-[#7C2D12] dark:border-[#C26A3D] dark:bg-[#331E15] dark:text-[#F7B997]'
+                              : 'border-[#DFC9A4] bg-white/80 text-[#6B4A23] hover:bg-[#F5E9D0] dark:border-[#523E21] dark:bg-[#1B150E] dark:text-[#D1B892]'
+                          }`}
+                        >
+                          Enviar a la Papelera de reciclaje
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="space-y-1.5">
+                    <span className="block text-[11px] font-semibold text-[#5E3409] dark:text-[#F5CF92]">
+                      Carpeta base local para subcarpetas «&lt;Saga&gt; duplicados»
+                    </span>
+                    <div className="rounded-lg border border-[#E5D3B4] bg-[#FFFDF8] px-3 py-2 font-mono text-xs text-[#4C381F] dark:border-[#4F3B20] dark:bg-[#18130C] dark:text-[#DCC6A4]">
+                      {duplicateQuarantineConfig.baseDir ? (
+                        <span className="break-all">{duplicateQuarantineConfig.baseDir}</span>
+                      ) : (
+                        <span className="italic text-[#8A7152] dark:text-[#9E886B]">
+                          Ninguna carpeta configurada (se te pedirá elegirla la primera vez)
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {onPickDuplicateBaseDir && (
+                      <button
+                        type="button"
+                        onClick={() => void onPickDuplicateBaseDir()}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-[#C9AE80] bg-white px-3 py-1.5 text-xs font-medium text-[#5E3409] hover:bg-[#F5E9D0] dark:border-[#6A4E27] dark:bg-[#2B2013] dark:text-[#F0C886] dark:hover:bg-[#362818]"
+                      >
+                        <FolderOpen className="h-3.5 w-3.5" />
+                        {duplicateQuarantineConfig.baseDir
+                          ? 'Cambiar carpeta base'
+                          : 'Elegir carpeta base'}
+                      </button>
+                    )}
+
+                    {onSaveDuplicateQuarantineConfig && duplicateQuarantineConfig.baseDir && (
+                      <button
+                        type="button"
+                        onClick={() => void onSaveDuplicateQuarantineConfig({ baseDir: '' })}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-[#DFBCB7] bg-[#FBF2F0] px-3 py-1.5 text-xs font-medium text-[#842C26] hover:bg-[#F5E2DE] dark:border-[#5C2B28] dark:bg-[#2C1817] dark:text-[#F0C2BE]"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        Olvidar carpeta base
+                      </button>
+                    )}
+                  </div>
                 </div>
               )}
 

@@ -10,8 +10,9 @@ import type {
   SeriesOrderSource,
 } from '../../src/types/epub.ts';
 import type { EpubPrepDatabase } from '../db/sqlite.ts';
+import { isSpanishLanguageTag, isSynopsisContaminated } from '../epub/reader.ts';
 import { queryAllProviders } from '../providers/index.ts';
-import type { FetchLike } from '../providers/appleBooks.ts';
+import { isVerifiedAuthorAndTitleMatch, type FetchLike } from '../providers/appleBooks.ts';
 
 const SPANISH_STOPWORDS = new Set([
   'el',
@@ -399,9 +400,10 @@ export function isBlockedByAntiEnglishRule(params: {
   const currentLang = detectLanguage(current, params.currentDeclaredLang);
   const candidateLang = detectLanguage(candidate, params.candidateDeclaredLang);
   const preferSpanish = (params.preferredLanguage ?? 'es').toLowerCase().startsWith('es');
+  const isDeclaredSpanish = isSpanishLanguageTag(params.currentDeclaredLang);
 
-  // Strict rule: never overwrite Spanish content with English content
-  if (current.length > 0 && currentLang === 'es' && candidateLang === 'en') {
+  // Strict rule: never overwrite Spanish content or a book declared as <dc:language>es</dc:language> with English content
+  if (((current.length > 0 && currentLang === 'es') || isDeclaredSpanish) && candidateLang === 'en') {
     return {
       blocked: true,
       reason: 'Bloqueado por regla anti-inglés: el contenido actual está en español y el resultado propuesto está en inglés.',
@@ -539,8 +541,52 @@ export function buildBookNormalizationProposal(
     }
   }
 
-  const matches = deps.providerMatches ?? [];
+  const rawMatches = deps.providerMatches ?? [];
   const statuses = deps.providerStatuses ?? [];
+  const queryForVerification = {
+    title: cleanedTitle || book.title,
+    author: canonicalAuthor ?? cleanedAuthor,
+  };
+
+  const matches: ProviderBookMatch[] = [];
+  for (const match of rawMatches) {
+    // Check anti-English guards on title/description before filtering so blockedNotes always records rejections
+    if (match.title) {
+      const titleGuard = isBlockedByAntiEnglishRule({
+        currentText: book.title,
+        currentDeclaredLang: book.language,
+        candidateText: match.title,
+        candidateDeclaredLang: match.language,
+        preferredLanguage,
+      });
+      if (titleGuard.blocked && titleGuard.reason) {
+        blockedNotes.push(
+          `Título conservado en español (descartado "${match.title}" de ${getProviderLabel(match.provider)}).`
+        );
+      }
+    }
+    if (match.description) {
+      const descGuard = isBlockedByAntiEnglishRule({
+        currentText: book.description,
+        currentDeclaredLang: book.language,
+        candidateText: match.description,
+        candidateDeclaredLang: match.language,
+        preferredLanguage,
+      });
+      if (descGuard.blocked && descGuard.reason) {
+        blockedNotes.push(`Sinopsis (${getProviderLabel(match.provider)}): ${descGuard.reason}`);
+      }
+    }
+
+    if (queryForVerification.title && !isVerifiedAuthorAndTitleMatch(queryForVerification, match)) {
+      blockedNotes.push(
+        `Coincidencia descartada por no verificar autor + título normalizado (${getProviderLabel(match.provider)}: "${match.title}").`
+      );
+      continue;
+    }
+
+    matches.push(match);
+  }
 
   const appleMatches = matches.filter((m) => m.provider === 'appleBooks');
   const googleMatches = matches.filter((m) => m.provider === 'googleBooks');
@@ -789,18 +835,27 @@ export function buildBookNormalizationProposal(
       continue;
     }
 
-    const currentLen = book.description.trim().length;
+    const currentTrimmed = book.description.trim();
+    const currentLen = currentTrimmed.length;
+    const currentIsEnglishInSpanishBook =
+      isSpanishLanguageTag(book.language, book.title) &&
+      currentLen > 0 &&
+      detectLanguage(currentTrimmed) === 'en';
+    const currentIsContaminated = isSynopsisContaminated(currentTrimmed);
     const isMeaningfullyBetter =
-      currentLen === 0 || (currentLen < 80 && cand.text.length > currentLen + 60);
+      currentLen === 0 ||
+      currentIsEnglishInSpanishBook ||
+      currentIsContaminated ||
+      (currentLen < 80 && cand.text.length > currentLen + 60);
 
-    if (isMeaningfullyBetter && cand.text !== book.description.trim()) {
+    if (isMeaningfullyBetter && cand.text !== currentTrimmed) {
       suggestions.push({
         field: 'description',
         currentValue: book.description,
         proposedValue: cand.text,
         source: cand.provider,
         reason:
-          currentLen === 0
+          currentLen === 0 || currentIsEnglishInSpanishBook || currentIsContaminated
             ? `Sinopsis en español completada desde ${getProviderLabel(cand.provider)}`
             : `Sinopsis ampliada en español desde ${getProviderLabel(cand.provider)}`,
       });
@@ -922,6 +977,7 @@ export async function normalizeAndSearchBook(
       title: preClean.cleanTitle || book.title,
       author: resolvedAuthor,
       isbn: book.isbn,
+      language: book.language || 'es',
     },
     {
       timeoutMs: options?.timeoutMs,

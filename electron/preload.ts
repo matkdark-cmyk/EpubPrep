@@ -15,8 +15,12 @@ import type {
   BookAvailabilityResult,
   BookNormalizationProposal,
   CanonicalAlias,
+  ClearCompletedWorkbenchRequest,
+  ClearCompletedWorkbenchResult,
   CollectionRecord,
   DirectoryAccessResult,
+  DuplicateDestinationMode,
+  DuplicateQuarantineConfig,
   EpubBook,
   EpubPrepApi,
   ExportBatchSummary,
@@ -32,6 +36,8 @@ import type {
   ScanResult,
   SearchSourceConfig,
   SelectedCoverDraft,
+  SeriesCleanupExecuteRequest,
+  SeriesCleanupExecuteResult,
   SeriesCompletenessRequest,
   SeriesCompletenessResult,
   WatcherDetectedPayload,
@@ -181,6 +187,24 @@ const epubPrepApi: EpubPrepApi = {
       ipcRenderer.removeListener('ai:tool-progress', handler);
     };
   },
+  getDuplicateQuarantineConfig: (): Promise<DuplicateQuarantineConfig> =>
+    ipcRenderer.invoke('duplicates:get-config'),
+  saveDuplicateQuarantineConfig: (partial: {
+    mode?: DuplicateDestinationMode;
+    baseDir?: string;
+  }): Promise<DuplicateQuarantineConfig> => ipcRenderer.invoke('duplicates:save-config', partial),
+  pickDuplicateBaseDir: (): Promise<DuplicateQuarantineConfig | null> =>
+    ipcRenderer.invoke('duplicates:pick-base-dir'),
+  executeSeriesCleanup: (
+    request: SeriesCleanupExecuteRequest
+  ): Promise<SeriesCleanupExecuteResult> =>
+    ipcRenderer.invoke('duplicates:execute-cleanup', request),
+  openLocalFolderPath: (folderPath: string): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('duplicates:open-folder', folderPath),
+  clearCompletedFromWorkbench: (
+    request: ClearCompletedWorkbenchRequest
+  ): Promise<ClearCompletedWorkbenchResult> =>
+    ipcRenderer.invoke('workbench:clear-completed', request),
 };
 
 contextBridge.exposeInMainWorld('epubPrep', epubPrepApi);

@@ -230,3 +230,77 @@ test('los proveedores en paralelo no rompen la app ante fallos, 429 o respuestas
   assert.equal(descSuggestion?.source, 'appleBooks');
   assert.ok(descSuggestion?.proposedValue.includes('cenizas'));
 });
+
+test('PROMPT 9A: proveedores externos exigen coincidencia combinada de autor + título normalizado y rechazan sinopsis en inglés cuando dc:language es es', async () => {
+  const mockProviderFetch: FetchLike = async (url) => {
+    if (url.includes('googleapis.com')) {
+      return new Response(
+        JSON.stringify({
+          items: [
+            // False positive 1: same title, different author -> must be rejected
+            {
+              volumeInfo: {
+                title: 'El camino de los reyes',
+                authors: ['Stephen King'],
+                description:
+                  'Una sinopsis falsa de otro autor completamente distinto que no debe aceptarse.',
+                publisher: 'Editorial Falsa',
+                publishedDate: '2015',
+                language: 'es',
+              },
+            },
+            // False positive 2: same author, completely different book title -> must be rejected
+            {
+              volumeInfo: {
+                title: 'Elantris',
+                authors: ['Brandon Sanderson'],
+                description:
+                  'La ciudad de Elantris fue antaño un lugar de gloria y poder mágico.',
+                publisher: 'Nova',
+                publishedDate: '2005',
+                language: 'es',
+              },
+            },
+            // Match 3: right author + right title, but English synopsis on a Spanish query -> synopsis must be stripped/rejected
+            {
+              volumeInfo: {
+                title: 'El camino de los reyes',
+                authors: ['Brandon Sanderson'],
+                description:
+                  'Roshar is a world of stone and storms. Uncanny tempests of incredible power sweep across the rocky terrain so frequently that they have shaped ecology and civilization.',
+                publisher: 'Nova',
+                publishedDate: '2010',
+                language: 'en',
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    return new Response(JSON.stringify({ results: [], docs: [], search: [] }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+
+  const book = makeBook({
+    title: 'El camino de los reyes',
+    authors: ['Brandon Sanderson'],
+    authorDisplay: 'Brandon Sanderson',
+    description: '',
+    language: 'es',
+  });
+
+  const proposal = await normalizeAndSearchBook(book, {
+    fetchFn: mockProviderFetch,
+    timeoutMs: 3000,
+  });
+
+  // False positives (Stephen King / Elantris) and English synopsis must NOT produce a description suggestion
+  assert.equal(proposal.suggestions.some((s) => s.field === 'description'), false);
+  // Editorial Falsa from Stephen King false positive must NOT be suggested
+  const pubSuggestion = proposal.suggestions.find((s) => s.field === 'publisher');
+  assert.notEqual(pubSuggestion?.proposedValue, 'Editorial Falsa');
+});

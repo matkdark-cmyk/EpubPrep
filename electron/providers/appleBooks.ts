@@ -1,9 +1,11 @@
+import { detectSynopsisLanguage, isSpanishLanguageTag } from '../epub/reader.ts';
 import type { ProviderBookMatch, ProviderSearchStatus } from '../../src/types/epub.ts';
 
 export interface ProviderQueryInput {
   title: string;
   author: string;
   isbn?: string;
+  language?: string;
 }
 
 export interface ProviderSearchResponse {
@@ -27,6 +29,45 @@ interface AppleSearchPayload {
   resultCount?: number;
   results?: AppleEbookItem[];
 }
+
+const TITLE_MATCH_STOPWORDS = new Set([
+  'el',
+  'la',
+  'los',
+  'las',
+  'un',
+  'una',
+  'unos',
+  'unas',
+  'de',
+  'del',
+  'al',
+  'en',
+  'con',
+  'por',
+  'para',
+  'sin',
+  'sobre',
+  'entre',
+  'the',
+  'and',
+  'for',
+  'from',
+  'with',
+  'into',
+]);
+
+const PLACEHOLDER_AUTHORS = new Set([
+  'autor desconocido',
+  'desconocido',
+  'unknown',
+  'unknown author',
+  'anonimo',
+  'anónimo',
+  'varios autores',
+  'vv aa',
+  'vvaa',
+]);
 
 function stripHtml(raw: string): string {
   return raw
@@ -64,12 +105,161 @@ export function upscaleAppleArtworkUrl(url: string | undefined): {
 
 function normalizeToken(value: string): string {
   return value
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/\([^)]*\)/g, ' ')
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
     .replace(/[^a-z0-9\s]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+function extractCoreTitle(value: string): string {
+  const withoutBrackets = value.replace(/\[[^\]]*\]/g, ' ').replace(/\([^)]*\)/g, ' ');
+  const parts = withoutBrackets.split(/\s*(?::|—|–|\s-\s)\s*/);
+  const first = (parts[0] ?? '').trim();
+  const normalizedFirst = normalizeToken(first);
+  return normalizedFirst.length >= 3 ? normalizedFirst : normalizeToken(withoutBrackets);
+}
+
+function containsWholePhrase(haystack: string, needle: string): boolean {
+  if (!haystack || !needle) return false;
+  const paddedHaystack = ` ${haystack} `;
+  const paddedNeedle = ` ${needle} `;
+  return paddedHaystack.includes(paddedNeedle);
+}
+
+export function isVerifiedAuthorAndTitleMatch(
+  query: { title: string; author: string },
+  candidate: { title: string; subtitle?: string; authors: string[] }
+): boolean {
+  const qFull = normalizeToken(query.title);
+  const qCore = extractCoreTitle(query.title);
+  const cTitleOnly = normalizeToken(candidate.title);
+  const cCore = extractCoreTitle(candidate.title);
+  const cFull = normalizeToken([candidate.title, candidate.subtitle].filter(Boolean).join(' '));
+
+  if (!qFull || !cTitleOnly) {
+    return false;
+  }
+
+  let titleMatches = false;
+  if (
+    cTitleOnly === qFull ||
+    cCore === qCore ||
+    cFull === qFull ||
+    cTitleOnly === qCore ||
+    cCore === qFull
+  ) {
+    titleMatches = true;
+  } else if (
+    qCore.length >= 4 &&
+    cCore.length >= 4 &&
+    (containsWholePhrase(cTitleOnly, qCore) ||
+      containsWholePhrase(qFull, cCore) ||
+      containsWholePhrase(cCore, qCore))
+  ) {
+    const qCoreWords = qCore.split(' ').filter(Boolean);
+    const cCoreWords = cCore.split(' ').filter(Boolean);
+    const minLen = Math.min(qCoreWords.length, cCoreWords.length);
+    const maxLen = Math.max(qCoreWords.length, cCoreWords.length);
+    if (minLen >= 2 || minLen / Math.max(1, maxLen) >= 0.5) {
+      titleMatches = true;
+    }
+  }
+
+  if (!titleMatches) {
+    const qSigWords = qCore
+      .split(' ')
+      .filter((w) => w.length > 2 && !TITLE_MATCH_STOPWORDS.has(w));
+    const cSigWords = cCore
+      .split(' ')
+      .filter((w) => w.length > 2 && !TITLE_MATCH_STOPWORDS.has(w));
+
+    if (qSigWords.length > 0 && cSigWords.length > 0) {
+      const cWordSet = new Set(cFull.split(' ').filter(Boolean));
+      const qWordSet = new Set(qFull.split(' ').filter(Boolean));
+      const qOverlap = qSigWords.filter((w) => cWordSet.has(w)).length / qSigWords.length;
+      const cOverlap = cSigWords.filter((w) => qWordSet.has(w)).length / cSigWords.length;
+      if (qOverlap >= 0.7 && cOverlap >= 0.6) {
+        titleMatches = true;
+      }
+    }
+  }
+
+  if (!titleMatches) {
+    return false;
+  }
+
+  const qAuthor = normalizeToken(query.author);
+  if (!qAuthor || PLACEHOLDER_AUTHORS.has(qAuthor)) {
+    return true;
+  }
+
+  const cAuthor = normalizeToken((candidate.authors ?? []).join(' '));
+  if (!cAuthor) {
+    return false;
+  }
+
+  if (containsWholePhrase(cAuthor, qAuthor) || containsWholePhrase(qAuthor, cAuthor)) {
+    return true;
+  }
+
+  const qTokens = qAuthor.split(' ').filter(Boolean);
+  const cTokens = cAuthor.split(' ').filter(Boolean);
+  const cTokenSet = new Set(cTokens);
+  const qSurnames = qTokens.filter((t) => t.length >= 3);
+  if (qSurnames.length === 0) {
+    return false;
+  }
+
+  const primarySurname = qSurnames.at(-1)!;
+  const surnameMatches =
+    cTokenSet.has(primarySurname) ||
+    (qSurnames.length >= 2 && qSurnames.slice(-2).some((s) => cTokenSet.has(s)));
+
+  if (!surnameMatches) {
+    return false;
+  }
+
+  if (qTokens.length >= 2 && cTokens.length >= 2) {
+    const qFirst = qTokens[0];
+    const cFirst = cTokens[0];
+    const firstCompatible =
+      qFirst === cFirst ||
+      (qFirst.length === 1 && cFirst.startsWith(qFirst)) ||
+      (cFirst.length === 1 && qFirst.startsWith(cFirst)) ||
+      cTokenSet.has(qFirst) ||
+      qTokens.includes(cFirst);
+    if (!firstCompatible) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+export function sanitizeProviderMatchForLanguage(
+  match: ProviderBookMatch,
+  preferredLanguage: string = 'es'
+): ProviderBookMatch {
+  if (!isSpanishLanguageTag(preferredLanguage)) {
+    return match;
+  }
+  const desc = (match.description ?? '').trim();
+  if (!desc) {
+    return match;
+  }
+  const matchLang = (match.language ?? '').trim().toLowerCase();
+  const detectedDescLang = detectSynopsisLanguage(desc);
+  if (detectedDescLang === 'en' || (matchLang.startsWith('en') && detectedDescLang !== 'es')) {
+    return {
+      ...match,
+      description: '',
+    };
+  }
+  return match;
 }
 
 function computeRelevance(query: ProviderQueryInput, title: string, author: string): number {
@@ -147,6 +337,7 @@ export async function searchAppleBooks(
 
     const payload = (await response.json()) as AppleSearchPayload;
     const results = Array.isArray(payload.results) ? payload.results : [];
+    const targetLang = query.language ?? 'es';
 
     const matches: ProviderBookMatch[] = results
       .map((item) => {
@@ -170,7 +361,14 @@ export async function searchAppleBooks(
           score: computeRelevance(query, title, author),
         };
       })
-      .filter((m) => m.title.length > 0)
+      .filter(
+        (m) =>
+          m.title.length > 0 &&
+          (query.title.trim() && query.author.trim()
+            ? isVerifiedAuthorAndTitleMatch(query, m)
+            : true)
+      )
+      .map((m) => sanitizeProviderMatchForLanguage(m, targetLang))
       .sort((a, b) => b.score - a.score);
 
     return {

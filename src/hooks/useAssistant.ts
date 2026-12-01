@@ -20,6 +20,9 @@ import type {
   AiSettingsView,
   BookDraft,
   BookNormalizationProposal,
+  ClearCompletedWorkbenchResult,
+  DuplicateDestinationMode,
+  DuplicateQuarantineConfig,
   EpubBook,
   LibraryBookSummaryItem,
   LocalLibraryAccessConfig,
@@ -28,6 +31,10 @@ import type {
   MascotPreferencesUpdateInput,
   MascotState,
   ProactiveSuggestion,
+  SeriesCleanupDiscardItem,
+  SeriesCleanupExecuteResult,
+  SeriesCleanupKeepItem,
+  WorkbenchCleanupPlan,
 } from '../types/epub.ts';
 
 const BROWSER_MASCOT_PREFS_KEY = 'epubprep-mascot-prefs';
@@ -76,6 +83,19 @@ const DEFAULT_LOCAL_LIBRARY_ACCESS: LocalLibraryAccessConfig = {
   updatedAt: '',
 };
 
+const DEFAULT_DUPLICATE_QUARANTINE: DuplicateQuarantineConfig = {
+  mode: 'folder',
+  baseDir: '',
+  updatedAt: '',
+};
+
+export interface SeriesCleanupConfirmOptions {
+  destinationMode: DuplicateDestinationMode;
+  baseDir?: string;
+  finalKeepItems: SeriesCleanupKeepItem[];
+  finalDiscardItems: SeriesCleanupDiscardItem[];
+}
+
 interface UseAssistantParams {
   books: EpubBook[];
   draftsById: Record<string, BookDraft>;
@@ -84,6 +104,7 @@ interface UseAssistantParams {
   duplicatesById: Record<string, DuplicateBookInfo>;
   missingCountsByBlockId: Record<string, number>;
   defaultDestinationPath: string;
+  discardedBookIds?: string[];
   onApplyToolActions: (actions: AiAppliedToolAction[]) => void;
   onConfirmDiscardDuplicates: (discardBookIds: string[]) => void;
   onConfirmPrepareNasExport: (bookIds: string[], destinationPath?: string) => void;
@@ -162,6 +183,7 @@ export function useAssistant({
   duplicatesById,
   missingCountsByBlockId,
   defaultDestinationPath,
+  discardedBookIds = [],
   onApplyToolActions,
   onConfirmDiscardDuplicates,
   onConfirmPrepareNasExport,
@@ -177,12 +199,14 @@ export function useAssistant({
   const [localLibraryAccess, setLocalLibraryAccess] = useState<LocalLibraryAccessConfig>(
     DEFAULT_LOCAL_LIBRARY_ACCESS
   );
+  const [duplicateQuarantineConfig, setDuplicateQuarantineConfig] =
+    useState<DuplicateQuarantineConfig>(DEFAULT_DUPLICATE_QUARANTINE);
   const [isExportSuccessActive, setIsExportSuccessActive] = useState(false);
   const [seenProactiveSignature, setSeenProactiveSignature] = useState('');
   const exportSuccessTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sessionIdRef = useRef<string>(createChatSessionUuid());
 
-  // Hydrate sanitized AI settings view, active persona mode, mascot prefs & local library access from Electron main
+  // Hydrate sanitized AI settings view, active persona mode, mascot prefs, local library & duplicate quarantine config
   useEffect(() => {
     if (!window.epubPrep) return;
     let active = true;
@@ -191,14 +215,24 @@ export function useAssistant({
       window.epubPrep.getAiPersonaState(),
       window.epubPrep.getMascotPreferences(),
       window.epubPrep.getLocalLibraryAccess(),
+      window.epubPrep.getDuplicateQuarantineConfig(),
     ])
-      .then(([loadedSettings, personaState, loadedMascotPrefs, loadedLibraryAccess]) => {
-        if (!active) return;
-        setAiSettings(loadedSettings);
-        setMode(personaState.mode);
-        setMascotPrefs(loadedMascotPrefs);
-        setLocalLibraryAccess(loadedLibraryAccess);
-      })
+      .then(
+        ([
+          loadedSettings,
+          personaState,
+          loadedMascotPrefs,
+          loadedLibraryAccess,
+          loadedDuplicateConfig,
+        ]) => {
+          if (!active) return;
+          setAiSettings(loadedSettings);
+          setMode(personaState.mode);
+          setMascotPrefs(loadedMascotPrefs);
+          setLocalLibraryAccess(loadedLibraryAccess);
+          setDuplicateQuarantineConfig(loadedDuplicateConfig);
+        }
+      )
       .catch(() => {
         // Ignore boot hydration failures gracefully
       });
@@ -403,6 +437,72 @@ export function useAssistant({
     [aiSettings.model, aiSettings.provider]
   );
 
+  const triggerExportSuccess = useCallback((durationMs = 3000) => {
+    if (exportSuccessTimerRef.current) {
+      clearTimeout(exportSuccessTimerRef.current);
+    }
+    setIsExportSuccessActive(true);
+    exportSuccessTimerRef.current = setTimeout(() => {
+      setIsExportSuccessActive(false);
+      exportSuccessTimerRef.current = null;
+    }, durationMs);
+  }, []);
+
+  const promptProactiveWorkbenchCleanup = useCallback((plan: WorkbenchCleanupPlan) => {
+    if (plan.completedToClear.length === 0) return;
+
+    const details: string[] = [
+      ...plan.completedToClear
+        .slice(0, 6)
+        .map(
+          (item) =>
+            `[Sale de la mesa · En colección y NAS] ${item.series ? `${item.series}${item.seriesIndex ? ` #${item.seriesIndex}` : ''} — ` : ''}${item.title}`
+        ),
+      ...plan.remainingOnWorkbench
+        .slice(0, 4)
+        .map(
+          (item) =>
+            `[Se queda en la mesa] ${item.title} (${!item.isEdited ? 'En edición' : 'Sin exportar al NAS aún'})`
+        ),
+    ];
+
+    const pendingConfirmation: AiPendingConfirmation = {
+      id: `confirm_wb_${Date.now()}`,
+      toolName: 'preview_workbench_cleanup',
+      title: `Despejar mesa de trabajo (${plan.completedToClear.length} ${plan.completedToClear.length === 1 ? 'completado' : 'completados'})`,
+      summary: plan.confirmationQuestion,
+      details,
+      payload: {
+        workbenchCleanupPlan: plan,
+      },
+      status: 'pending',
+    };
+
+    const proactiveMsg: AiChatMessage = {
+      id: makeMessageId('assistant'),
+      role: 'assistant',
+      content: plan.confirmationQuestion,
+      mode: 'librarian',
+      timestamp: new Date().toISOString(),
+      pendingConfirmation,
+    };
+
+    setMessages((prev) => [
+      ...prev.map((m) =>
+        m.pendingConfirmation &&
+        m.pendingConfirmation.toolName === 'preview_workbench_cleanup' &&
+        m.pendingConfirmation.status === 'pending'
+          ? {
+              ...m,
+              pendingConfirmation: { ...m.pendingConfirmation, status: 'cancelled' as const },
+            }
+          : m
+      ),
+      proactiveMsg,
+    ]);
+    setIsOpen(true);
+  }, []);
+
   const sendMessage = useCallback(
     async (
       rawText: string,
@@ -410,6 +510,12 @@ export function useAssistant({
     ) => {
       const text = rawText.trim();
       if (!text || isThinking) return;
+
+      const hasPendingWorkbenchCleanup = messages.some(
+        (m) =>
+          m.pendingConfirmation?.toolName === 'preview_workbench_cleanup' &&
+          m.pendingConfirmation.status === 'pending'
+      );
 
       if (!options?.silentUserBubble) {
         const userMsg: AiChatMessage = {
@@ -449,11 +555,13 @@ export function useAssistant({
           message: text,
           sessionId: sessionIdRef.current,
           oneTimeLibraryApproval: options?.oneTimeLibraryApproval === true,
+          hasPendingWorkbenchCleanup,
           books,
           draftsById,
           proposalsById,
           libraryContext,
           defaultDestinationPath,
+          discardedBookIds,
         });
 
         setMode(response.mode);
@@ -463,6 +571,49 @@ export function useAssistant({
 
         if (response.actions.length > 0) {
           onApplyToolActions(response.actions);
+          // If an execute_series_cleanup action ran via chat confirmation ("sí"), mark the pending card confirmed
+          const cleanupAction = response.actions.find((a) => a.cleanupResult);
+          if (cleanupAction?.cleanupResult) {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.pendingConfirmation &&
+                m.pendingConfirmation.status === 'pending' &&
+                m.pendingConfirmation.payload.cleanupPlan?.planId ===
+                  cleanupAction.cleanupResult?.planId
+                  ? {
+                      ...m,
+                      pendingConfirmation: {
+                        ...m.pendingConfirmation,
+                        status: 'confirmed',
+                        executionResult: cleanupAction.cleanupResult,
+                      },
+                    }
+                  : m
+              )
+            );
+          }
+
+          // If clear_completed_from_workbench ran via chat confirmation ("sí"), mark the pending workbench card confirmed
+          const wbAction = response.actions.find((a) => a.workbenchCleanupResult);
+          if (wbAction?.workbenchCleanupResult) {
+            triggerExportSuccess();
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.pendingConfirmation &&
+                m.pendingConfirmation.status === 'pending' &&
+                m.pendingConfirmation.toolName === 'preview_workbench_cleanup'
+                  ? {
+                      ...m,
+                      pendingConfirmation: {
+                        ...m.pendingConfirmation,
+                        status: 'confirmed',
+                        workbenchExecutionResult: wbAction.workbenchCleanupResult,
+                      },
+                    }
+                  : m
+              )
+            );
+          }
         }
 
         const assistantMsg: AiChatMessage = {
@@ -508,18 +659,219 @@ export function useAssistant({
     [
       books,
       defaultDestinationPath,
+      discardedBookIds,
       draftsById,
       duplicatesById,
       isThinking,
+      messages,
       mode,
       onApplyToolActions,
       proposalsById,
+      triggerExportSuccess,
     ]
   );
 
-  const confirmPendingAction = useCallback(
-    (messageId: string, confirmation: AiPendingConfirmation) => {
+  const confirmSeriesCleanupAction = useCallback(
+    async (
+      messageId: string,
+      confirmation: AiPendingConfirmation,
+      options: SeriesCleanupConfirmOptions
+    ) => {
       if (confirmation.status !== 'pending') return;
+      const plan = confirmation.payload.cleanupPlan;
+      if (!plan) return;
+
+      setIsThinking(true);
+      setToolProgressMessage('Ordenando saga y apartando duplicados…');
+      setLastError(null);
+
+      try {
+        const effectiveBaseDir =
+          options.baseDir?.trim() ||
+          duplicateQuarantineConfig.baseDir.trim() ||
+          plan.suggestedBaseDir.trim();
+
+        let execResult: SeriesCleanupExecuteResult;
+        if (window.epubPrep) {
+          execResult = await window.epubPrep.executeSeriesCleanup({
+            planId: plan.planId,
+            confirmedByUser: true,
+            seriesName: plan.seriesName,
+            destinationMode: options.destinationMode,
+            baseDir: effectiveBaseDir,
+            discardBooks: options.finalDiscardItems.map((d) => ({
+              bookId: d.bookId,
+              filePath: d.filePath,
+              fileName: d.fileName,
+            })),
+            keepBookIds: options.finalKeepItems.map((k) => k.bookId),
+          });
+        } else {
+          // Web preview fallback (no real disk access in browser)
+          execResult = {
+            ok: true,
+            planId: plan.planId,
+            seriesName: plan.seriesName,
+            destinationMode: options.destinationMode,
+            targetFolderPath:
+              options.destinationMode === 'folder' && effectiveBaseDir
+                ? `${effectiveBaseDir}/${plan.sagaFolderName}`
+                : undefined,
+            orderedCount: options.finalKeepItems.length,
+            discardedCount: options.finalDiscardItems.length,
+            discardedBookIds: options.finalDiscardItems.map((d) => d.bookId),
+            discardedFilePaths: options.finalDiscardItems.map((d) => d.filePath),
+            movedFiles: [],
+            failedFiles: [],
+            summary: `Listo: ${options.finalKeepItems.length} libros ordenados en «${plan.seriesName}» y ${options.finalDiscardItems.length} duplicados apartados de la sesión.`,
+          };
+        }
+
+        if (execResult.error === 'MISSING_BASE_DIR') {
+          setLastError(execResult.summary);
+          return;
+        }
+
+        // Build final merged drafts respecting any swapped kept copies
+        const finalDrafts: Record<string, BookDraft> = {};
+        for (const item of options.finalKeepItems) {
+          const baseDraft = plan.updatedDraftsById[item.bookId] ?? draftsById[item.bookId];
+          if (baseDraft) {
+            finalDrafts[item.bookId] = {
+              ...baseDraft,
+              title: item.cleanTitle || baseDraft.title,
+              author: item.author || baseDraft.author,
+              series: item.series || baseDraft.series,
+              seriesIndex: item.seriesIndex || baseDraft.seriesIndex,
+              ...(item.selectedCover ? { selectedCover: item.selectedCover } : {}),
+            };
+          }
+        }
+
+        onApplyToolActions([
+          {
+            toolName: 'execute_series_cleanup',
+            summary: execResult.summary,
+            orderedBookIds: options.finalKeepItems.map((k) => k.bookId),
+            updatedDraftsById: finalDrafts,
+            discardedBookIds: execResult.discardedBookIds,
+            cleanupResult: execResult,
+          },
+        ]);
+
+        setMessages((prev) => [
+          ...prev.map((m) =>
+            m.id === messageId && m.pendingConfirmation
+              ? {
+                  ...m,
+                  pendingConfirmation: {
+                    ...m.pendingConfirmation,
+                    status: 'confirmed' as const,
+                    executionResult: execResult,
+                  },
+                }
+              : m
+          ),
+          {
+            id: makeMessageId('assistant'),
+            role: 'assistant',
+            content: execResult.summary,
+            mode: 'librarian',
+            timestamp: new Date().toISOString(),
+            isError: !execResult.ok && execResult.failedFiles.length > 0,
+          },
+        ]);
+      } catch (error) {
+        const msg =
+          error instanceof Error
+            ? error.message
+            : 'No se pudo completar la limpieza y orden de la saga.';
+        setLastError(msg);
+      } finally {
+        setIsThinking(false);
+        setToolProgressMessage(null);
+      }
+    },
+    [draftsById, duplicateQuarantineConfig.baseDir, onApplyToolActions]
+  );
+
+  const confirmPendingAction = useCallback(
+    async (messageId: string, confirmation: AiPendingConfirmation) => {
+      if (confirmation.status !== 'pending') return;
+
+      if (confirmation.toolName === 'preview_workbench_cleanup') {
+        const plan = confirmation.payload.workbenchCleanupPlan;
+        setIsThinking(true);
+        setToolProgressMessage('Guardando en colección y despejando mesa de trabajo…');
+        setLastError(null);
+        try {
+          let result: ClearCompletedWorkbenchResult;
+          if (window.epubPrep?.clearCompletedFromWorkbench) {
+            result = await window.epubPrep.clearCompletedFromWorkbench({
+              confirmed: true,
+              planId: plan?.planId,
+              seriesName: plan?.seriesFilter,
+              books,
+              draftsById,
+            });
+          } else {
+            const clearedBookIds = plan?.completedToClear.map((c) => c.bookId) ?? [];
+            const remainingBookIds = plan?.remainingOnWorkbench.map((r) => r.bookId) ?? [];
+            result = {
+              ok: true,
+              planId: plan?.planId ?? `wb_clear_${Date.now()}`,
+              clearedCount: clearedBookIds.length,
+              remainingCount: remainingBookIds.length,
+              clearedBookIds,
+              remainingBookIds,
+              savedCollectionEntries: [],
+              summary: `Mesa de trabajo despejada: se retiraron ${clearedBookIds.length} ${clearedBookIds.length === 1 ? 'libro completado' : 'libros completados'} (siguen guardados en tu colección y en el NAS) y ${remainingBookIds.length} ${remainingBookIds.length === 1 ? 'libro pendiente permanece' : 'libros pendientes permanecen'} en la mesa.`,
+            };
+          }
+
+          onApplyToolActions([
+            {
+              toolName: 'clear_completed_from_workbench',
+              summary: result.summary,
+              clearedCompletedBookIds: result.clearedBookIds,
+              workbenchCleanupResult: result,
+            },
+          ]);
+          triggerExportSuccess();
+
+          setMessages((prev) => [
+            ...prev.map((m) =>
+              m.id === messageId && m.pendingConfirmation
+                ? {
+                    ...m,
+                    pendingConfirmation: {
+                      ...m.pendingConfirmation,
+                      status: 'confirmed' as const,
+                      workbenchExecutionResult: result,
+                    },
+                  }
+                : m
+            ),
+            {
+              id: makeMessageId('assistant'),
+              role: 'assistant',
+              content: result.summary,
+              mode: 'librarian',
+              timestamp: new Date().toISOString(),
+            },
+          ]);
+        } catch (error) {
+          const msg =
+            error instanceof Error
+              ? error.message
+              : 'No se pudo despejar la mesa de trabajo.';
+          setLastError(msg);
+        } finally {
+          setIsThinking(false);
+          setToolProgressMessage(null);
+        }
+        return;
+      }
 
       if (
         confirmation.toolName === 'discard_duplicates' &&
@@ -549,7 +901,16 @@ export function useAssistant({
         )
       );
     },
-    [onConfirmDiscardDuplicates, onConfirmPrepareNasExport]
+    [
+      books,
+      defaultDestinationPath,
+      draftsById,
+      onApplyToolActions,
+      onConfirmDiscardDuplicates,
+      onConfirmPrepareNasExport,
+      proposalsById,
+      triggerExportSuccess,
+    ]
   );
 
   const cancelPendingAction = useCallback((messageId: string) => {
@@ -604,17 +965,6 @@ export function useAssistant({
       mode,
     ]
   );
-
-  const triggerExportSuccess = useCallback((durationMs = 3000) => {
-    if (exportSuccessTimerRef.current) {
-      clearTimeout(exportSuccessTimerRef.current);
-    }
-    setIsExportSuccessActive(true);
-    exportSuccessTimerRef.current = setTimeout(() => {
-      setIsExportSuccessActive(false);
-      exportSuccessTimerRef.current = null;
-    }, durationMs);
-  }, []);
 
   const dismissError = useCallback(() => {
     setLastError(null);
@@ -812,6 +1162,50 @@ export function useAssistant({
     [saveLocalLibraryAccess, sendMessage]
   );
 
+  const saveDuplicateQuarantineConfig = useCallback(
+    async (partial: {
+      mode?: DuplicateDestinationMode;
+      baseDir?: string;
+    }): Promise<DuplicateQuarantineConfig> => {
+      if (window.epubPrep) {
+        const updated = await window.epubPrep.saveDuplicateQuarantineConfig(partial);
+        setDuplicateQuarantineConfig(updated);
+        return updated;
+      }
+      let next = duplicateQuarantineConfig;
+      setDuplicateQuarantineConfig((prev) => {
+        next = {
+          mode: partial.mode ?? prev.mode,
+          baseDir: typeof partial.baseDir === 'string' ? partial.baseDir.trim() : prev.baseDir,
+          updatedAt: new Date().toISOString(),
+        };
+        return next;
+      });
+      return next;
+    },
+    [duplicateQuarantineConfig]
+  );
+
+  const pickDuplicateBaseDir = useCallback(async (): Promise<DuplicateQuarantineConfig | null> => {
+    if (!window.epubPrep) return null;
+    const updated = await window.epubPrep.pickDuplicateBaseDir();
+    if (updated) {
+      setDuplicateQuarantineConfig(updated);
+      setLastError(null);
+    }
+    return updated;
+  }, []);
+
+  const openLocalFolderPath = useCallback(async (folderPath: string) => {
+    if (!folderPath.trim()) return;
+    if (window.epubPrep) {
+      const res = await window.epubPrep.openLocalFolderPath(folderPath);
+      if (!res.ok && res.error) {
+        setLastError(res.error);
+      }
+    }
+  }, []);
+
   const openExternalHttpsUrl = useCallback(async (rawUrl: string) => {
     const trimmed = rawUrl.trim();
     if (!trimmed.toLowerCase().startsWith('https://')) {
@@ -855,7 +1249,9 @@ export function useAssistant({
     mascotPrefs,
     mascotState,
     localLibraryAccess,
+    duplicateQuarantineConfig,
     triggerExportSuccess,
+    promptProactiveWorkbenchCleanup,
     saveMascotPrefs,
     pickMascotOverride,
     resetMascotOverrides,
@@ -863,11 +1259,15 @@ export function useAssistant({
     pickLocalLibraryTarget,
     revokeLocalLibraryAccess,
     resolveLibraryAccessPrompt,
+    saveDuplicateQuarantineConfig,
+    pickDuplicateBaseDir,
+    openLocalFolderPath,
     openExternalHttpsUrl,
     saveAiSettings,
     testConnection,
     sendMessage,
     confirmPendingAction,
+    confirmSeriesCleanupAction,
     cancelPendingAction,
     resetChat,
   };

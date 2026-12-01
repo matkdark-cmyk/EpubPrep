@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Bot,
+  CheckCircle2,
   Download,
   FilePlus2,
   FolderOpen,
@@ -38,6 +39,8 @@ import {
   applySelectedCover,
   assignSequentialSeriesIndices,
   createInitialDraft,
+  isBookEditedInWorkbench,
+  markDraftExportedToNas,
   reorderBooksList,
   revertFieldToOriginal,
   type SequenceSortMode,
@@ -52,6 +55,7 @@ import {
   type BlockSortMode,
   type BookBlock,
 } from './lib/seriesGrouping.ts';
+import { previewWorkbenchCleanup } from './lib/workbenchCleanup.ts';
 import type {
   AiAppliedToolAction,
   AppSettings,
@@ -76,6 +80,7 @@ import type {
   SelectedCoverDraft,
   SeriesCompletenessResult,
   SeriesOwnedBookInput,
+  WorkbenchCleanupPlan,
   WorkspaceSessionSnapshot,
 } from './types/epub.ts';
 
@@ -302,6 +307,9 @@ export default function App() {
   const dragCounterRef = useRef(0);
   const assistantOpenRef = useRef(false);
   const triggerExportSuccessRef = useRef<(() => void) | null>(null);
+  const promptProactiveWorkbenchCleanupRef = useRef<((plan: WorkbenchCleanupPlan) => void) | null>(
+    null
+  );
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const booksRef = useRef<EpubBook[]>(books);
@@ -1491,12 +1499,18 @@ export default function App() {
       const summary = await window.epubPrep.exportBooks(exportItems);
       setExportSummary(summary);
 
-      // Remove moved source books from the active workspace list if they were moved successfully
+      const exportedSuccessIds = new Set(
+        summary.results.filter((r) => r.ok).map((r) => r.bookId)
+      );
       const movedSuccessIds = new Set(
         summary.results.filter((r) => r.ok && r.removedSource).map((r) => r.bookId)
       );
+
+      let nextBooksSnapshot = booksRef.current;
       if (movedSuccessIds.size > 0) {
-        setBooks((prev) => prev.filter((b) => !movedSuccessIds.has(b.id)));
+        nextBooksSnapshot = booksRef.current.filter((b) => !movedSuccessIds.has(b.id));
+        booksRef.current = nextBooksSnapshot;
+        setBooks(nextBooksSnapshot);
         setSelectedIds((prev) => {
           const next = new Set(prev);
           for (const id of movedSuccessIds) next.delete(id);
@@ -1504,11 +1518,44 @@ export default function App() {
         });
       }
 
+      let nextDraftsSnapshot = draftsRef.current;
+      if (exportedSuccessIds.size > 0) {
+        const exportedAt = new Date().toISOString();
+        const updatedDrafts: Record<string, BookDraft> = { ...draftsRef.current };
+        for (const bookId of exportedSuccessIds) {
+          if (movedSuccessIds.has(bookId)) {
+            delete updatedDrafts[bookId];
+            continue;
+          }
+          const existingDraft = updatedDrafts[bookId];
+          const sourceItem = exportItems.find((item) => item.book.id === bookId);
+          const baseDraft =
+            existingDraft ??
+            sourceItem?.draft ??
+            (sourceItem?.book ? createInitialDraft(sourceItem.book) : null);
+          if (baseDraft) {
+            updatedDrafts[bookId] = markDraftExportedToNas(baseDraft, exportedAt);
+          }
+        }
+        nextDraftsSnapshot = updatedDrafts;
+        draftsRef.current = updatedDrafts;
+        setDraftsById(updatedDrafts);
+      }
+
       // Refresh persistent "Mi colección" history immediately after export & celebrate for 3s
       if (summary.succeeded > 0) {
         triggerExportSuccessRef.current?.();
         const refreshedHistory = await window.epubPrep.listCollectionHistory();
         setCollectionRecords(refreshedHistory);
+
+        // Prompt 8B: Proactively ask in Nova's cloud if eligible edited & exported books are ready to clear
+        const cleanupPlan = previewWorkbenchCleanup({
+          books: nextBooksSnapshot,
+          draftsById: nextDraftsSnapshot,
+        });
+        if (cleanupPlan.completedToClear.length > 0) {
+          promptProactiveWorkbenchCleanupRef.current?.(cleanupPlan);
+        }
       }
     } catch (error) {
       const msg =
@@ -1645,26 +1692,63 @@ export default function App() {
     [isOptimizing]
   );
 
+  const [discardedBookIds, setDiscardedBookIds] = useState<string[]>([]);
+
   const handleApplyAssistantActions = useCallback((actions: AiAppliedToolAction[]) => {
     let appliedCount = 0;
     let lastSummary = '';
 
     for (const action of actions) {
-      if (action.orderedBookIds && action.orderedBookIds.length > 0) {
+      const discardSet = new Set(action.discardedBookIds ?? []);
+
+      if (discardSet.size > 0) {
+        setDiscardedBookIds((prev) => Array.from(new Set([...prev, ...discardSet])));
+        setSelectedIds((prev) => {
+          const next = new Set(prev);
+          for (const id of discardSet) next.delete(id);
+          return next;
+        });
+        setProposalsById((prev) => {
+          const next = { ...prev };
+          for (const id of discardSet) delete next[id];
+          return next;
+        });
+      }
+
+      if ((action.orderedBookIds && action.orderedBookIds.length > 0) || discardSet.size > 0) {
         setBooks((prev) => {
-          const byId = new Map(prev.map((b) => [b.id, b]));
-          const next = action.orderedBookIds!
+          const remaining = prev.filter((b) => !discardSet.has(b.id));
+          if (!action.orderedBookIds || action.orderedBookIds.length === 0) {
+            return remaining;
+          }
+          const byId = new Map(remaining.map((b) => [b.id, b]));
+          const next = action.orderedBookIds
+            .filter((id) => !discardSet.has(id))
             .map((id) => byId.get(id))
             .filter((b): b is EpubBook => Boolean(b));
-          for (const b of prev) {
-            if (!action.orderedBookIds!.includes(b.id)) next.push(b);
+          const placed = new Set(next.map((b) => b.id));
+          for (const b of remaining) {
+            if (!placed.has(b.id)) next.push(b);
           }
           return next;
         });
       }
 
-      if (action.updatedDraftsById) {
-        setDraftsById(action.updatedDraftsById);
+      if (action.updatedDraftsById || discardSet.size > 0) {
+        setDraftsById((prev) => {
+          const next = { ...prev };
+          if (action.updatedDraftsById) {
+            for (const [bookId, updatedDraft] of Object.entries(action.updatedDraftsById)) {
+              if (!discardSet.has(bookId)) {
+                next[bookId] = updatedDraft;
+              }
+            }
+          }
+          for (const id of discardSet) {
+            delete next[id];
+          }
+          return next;
+        });
         appliedCount += 1;
         lastSummary = action.summary;
       }
@@ -1674,7 +1758,7 @@ export default function App() {
           const next = { ...prev };
           for (const upd of action.metadataUpdates!) {
             const current = next[upd.bookId];
-            if (!current) continue;
+            if (!current || discardSet.has(upd.bookId)) continue;
             next[upd.bookId] = {
               ...current,
               ...(typeof upd.title === 'string' ? { title: upd.title } : {}),
@@ -1694,11 +1778,34 @@ export default function App() {
           const next = { ...prev };
           for (const item of action.coverSelections!) {
             const current = next[item.bookId];
-            if (!current) continue;
+            if (!current || discardSet.has(item.bookId)) continue;
             next[item.bookId] = applySelectedCover(current, item.cover);
           }
           return next;
         });
+        appliedCount += 1;
+        lastSummary = action.summary;
+      }
+
+      const clearedSet = new Set(action.clearedCompletedBookIds ?? []);
+      if (clearedSet.size > 0) {
+        setBooks((prev) => prev.filter((b) => !clearedSet.has(b.id)));
+        setDraftsById((prev) => {
+          const next = { ...prev };
+          for (const id of clearedSet) delete next[id];
+          return next;
+        });
+        setProposalsById((prev) => {
+          const next = { ...prev };
+          for (const id of clearedSet) delete next[id];
+          return next;
+        });
+        setSelectedIds((prev) => {
+          const next = new Set(prev);
+          for (const id of clearedSet) next.delete(id);
+          return next;
+        });
+        triggerExportSuccessRef.current?.();
         appliedCount += 1;
         lastSummary = action.summary;
       }
@@ -1709,8 +1816,9 @@ export default function App() {
     }
   }, []);
 
-  const handleConfirmDiscardDuplicates = useCallback((discardBookIds: string[]) => {
-    const discardSet = new Set(discardBookIds);
+  const handleConfirmDiscardDuplicates = useCallback((discardIds: string[]) => {
+    const discardSet = new Set(discardIds);
+    setDiscardedBookIds((prev) => Array.from(new Set([...prev, ...discardIds])));
     setBooks((prev) => prev.filter((b) => !discardSet.has(b.id)));
     setDraftsById((prev) => {
       const next = { ...prev };
@@ -1728,31 +1836,35 @@ export default function App() {
       return next;
     });
     setNotice(
-      discardBookIds.length === 1
-        ? 'Se descartó 1 libro duplicado de la sesión actual (el archivo original en disco no se borró).'
-        : `Se descartaron ${discardBookIds.length} libros duplicados de la sesión actual (los archivos originales en disco no se borraron).`
+      discardIds.length === 1
+        ? 'Se descartó 1 libro duplicado de la sesión actual.'
+        : `Se descartaron ${discardIds.length} libros duplicados de la sesión actual.`
     );
   }, []);
 
-  const handleConfirmPrepareNasExport = useCallback((bookIds: string[]) => {
-    const idSet = new Set(bookIds);
-    const reqs: ExportBookRequest[] = booksRef.current
-      .filter((b) => idSet.has(b.id))
-      .map((book) => {
-        const draft = draftsRef.current[book.id];
-        return draft ? { book, draft } : null;
-      })
-      .filter((item): item is ExportBookRequest => item !== null);
+  const handleConfirmPrepareNasExport = useCallback(
+    (bookIds: string[]) => {
+      const discardedSet = new Set(discardedBookIds);
+      const idSet = new Set(bookIds.filter((id) => !discardedSet.has(id)));
+      const reqs: ExportBookRequest[] = booksRef.current
+        .filter((b) => idSet.has(b.id) && !discardedSet.has(b.id))
+        .map((book) => {
+          const draft = draftsRef.current[book.id];
+          return draft ? { book, draft } : null;
+        })
+        .filter((item): item is ExportBookRequest => item !== null);
 
-    if (reqs.length === 0) {
-      setNotice('No se encontraron libros válidos en la sesión para abrir la exportación al NAS.');
-      return;
-    }
+      if (reqs.length === 0) {
+        setNotice('No se encontraron libros válidos en la sesión para abrir la exportación al NAS.');
+        return;
+      }
 
-    setExportProgressById({});
-    setExportSummary(null);
-    setExportItems(reqs);
-  }, []);
+      setExportProgressById({});
+      setExportSummary(null);
+      setExportItems(reqs);
+    },
+    [discardedBookIds]
+  );
 
   const assistant = useAssistant({
     books,
@@ -1762,6 +1874,7 @@ export default function App() {
     duplicatesById,
     missingCountsByBlockId,
     defaultDestinationPath: settings.nasIngestPath,
+    discardedBookIds,
     onApplyToolActions: handleApplyAssistantActions,
     onConfirmDiscardDuplicates: handleConfirmDiscardDuplicates,
     onConfirmPrepareNasExport: handleConfirmPrepareNasExport,
@@ -1769,6 +1882,70 @@ export default function App() {
 
   assistantOpenRef.current = assistant.isOpen;
   triggerExportSuccessRef.current = assistant.triggerExportSuccess;
+  promptProactiveWorkbenchCleanupRef.current = assistant.promptProactiveWorkbenchCleanup;
+
+  // Prompt 8B: Books eligible to leave the workbench (edited === true && exportedToNas === true)
+  const completedExportedBooks = useMemo(
+    () =>
+      books.filter(
+        (b) =>
+          isBookEditedInWorkbench(b, draftsById[b.id]) &&
+          draftsById[b.id]?.exportedToNas === true
+      ),
+    [books, draftsById]
+  );
+
+  const handleClearExportedFromWorkbench = useCallback(async () => {
+    if (completedExportedBooks.length === 0) return;
+
+    let clearedIds: string[] = [];
+    let summaryText = '';
+
+    if (window.epubPrep?.clearCompletedFromWorkbench) {
+      const result = await window.epubPrep.clearCompletedFromWorkbench({
+        confirmed: true,
+        books: booksRef.current,
+        draftsById: draftsRef.current,
+      });
+      if (!result.ok) {
+        setNotice(result.summary);
+        return;
+      }
+      clearedIds = result.clearedBookIds;
+      summaryText = result.summary;
+    } else {
+      const plan = previewWorkbenchCleanup({
+        books: booksRef.current,
+        draftsById: draftsRef.current,
+      });
+      clearedIds = plan.completedToClear.map((item) => item.bookId);
+      const remainingCount = plan.remainingOnWorkbench.length;
+      summaryText = `Mesa de trabajo despejada: se retiraron ${clearedIds.length} ${clearedIds.length === 1 ? 'libro completado' : 'libros completados'} (siguen guardados en tu colección y en el NAS) y ${remainingCount} ${remainingCount === 1 ? 'libro pendiente permanece' : 'libros pendientes permanecen'} en la mesa.`;
+    }
+
+    if (clearedIds.length === 0) return;
+
+    const clearedSet = new Set(clearedIds);
+    setBooks((prev) => prev.filter((b) => !clearedSet.has(b.id)));
+    setDraftsById((prev) => {
+      const next = { ...prev };
+      for (const id of clearedSet) delete next[id];
+      return next;
+    });
+    setProposalsById((prev) => {
+      const next = { ...prev };
+      for (const id of clearedSet) delete next[id];
+      return next;
+    });
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      for (const id of clearedSet) next.delete(id);
+      return next;
+    });
+
+    assistant.triggerExportSuccess();
+    setNotice(summaryText);
+  }, [assistant, completedExportedBooks.length, settings.nasIngestPath]);
 
   const filteredBooks = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -2217,6 +2394,26 @@ export default function App() {
                       : `Exportar seleccionados al NAS (${exportTargetBooks.list.length})`
                     : 'Exportar al NAS'}
                 </button>
+
+                <button
+                  type="button"
+                  onClick={() => void handleClearExportedFromWorkbench()}
+                  disabled={
+                    isNormalizing ||
+                    isOptimizing ||
+                    isExporting ||
+                    completedExportedBooks.length === 0
+                  }
+                  data-testid="clear-exported-workbench-btn"
+                  title="Retirar de la mesa los libros que ya fueron editados y exportados al NAS (permanecen guardados en tu colección y en el NAS)"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#B8D2C8] bg-[#EAF2EF] px-3 py-2 text-xs font-medium text-[#1F4E43] transition-colors hover:bg-[#DCEAE4] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1F4E43] disabled:cursor-not-allowed disabled:opacity-50 dark:border-[#305A4D] dark:bg-[#192B26] dark:text-[#6EC5AD] dark:hover:bg-[#223B34] whitespace-nowrap shrink-0 tabular-nums"
+                >
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  <span>
+                    Limpiar exportados
+                    {completedExportedBooks.length > 0 ? ` (${completedExportedBooks.length})` : ''}
+                  </span>
+                </button>
               </div>
 
               <div className="flex items-center gap-3 text-xs text-[#6B6155] dark:text-[#A39A8C]">
@@ -2353,6 +2550,7 @@ export default function App() {
           aiSettings={assistant.aiSettings}
           mascotPrefs={assistant.mascotPrefs}
           localLibraryAccess={assistant.localLibraryAccess}
+          duplicateQuarantineConfig={assistant.duplicateQuarantineConfig}
           initialTab={settingsInitialTab}
           onSaveSettings={handleSaveSettings}
           onUpsertAuthorAlias={handleUpsertAuthorAlias}
@@ -2369,11 +2567,13 @@ export default function App() {
           onSaveLocalLibraryAccess={assistant.saveLocalLibraryAccess}
           onPickLocalLibraryTarget={assistant.pickLocalLibraryTarget}
           onRevokeLocalLibraryAccess={assistant.revokeLocalLibraryAccess}
+          onSaveDuplicateQuarantineConfig={assistant.saveDuplicateQuarantineConfig}
+          onPickDuplicateBaseDir={assistant.pickDuplicateBaseDir}
           onClose={() => setIsSettingsOpen(false)}
         />
       )}
 
-      {/* Prompt 5 & 6: Floating Context Cloud & Animated Worm Mascot */}
+      {/* Prompt 5, 6 & 7: Floating Context Cloud & Animated Worm Mascot */}
       <AssistantCloud
         isOpen={assistant.isOpen}
         mode={assistant.mode}
@@ -2388,14 +2588,20 @@ export default function App() {
         lastError={assistant.lastError}
         proactiveSuggestions={assistant.proactiveSuggestions}
         localLibraryAccess={assistant.localLibraryAccess}
+        duplicateQuarantineConfig={assistant.duplicateQuarantineConfig}
         onSendMessage={(msg) => void assistant.sendMessage(msg)}
         onRunAutoOptimize={() => void handleAutoOptimize('all')}
         onConfirmAction={assistant.confirmPendingAction}
+        onConfirmSeriesCleanup={(messageId, confirmation, options) =>
+          void assistant.confirmSeriesCleanupAction(messageId, confirmation, options)
+        }
         onCancelAction={assistant.cancelPendingAction}
         onPickLocalLibraryTarget={assistant.pickLocalLibraryTarget}
         onResolveLibraryAccessPrompt={(messageId, prompt, decision) =>
           void assistant.resolveLibraryAccessPrompt(messageId, prompt, decision)
         }
+        onPickDuplicateBaseDir={assistant.pickDuplicateBaseDir}
+        onOpenLocalFolder={(folderPath) => void assistant.openLocalFolderPath(folderPath)}
         onOpenHttpsUrl={(url) => void assistant.openExternalHttpsUrl(url)}
         onDismissError={assistant.dismissError}
         onResetChat={() => void assistant.resetChat()}

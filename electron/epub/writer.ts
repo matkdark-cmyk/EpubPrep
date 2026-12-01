@@ -6,9 +6,14 @@ import path from 'node:path';
 import { XMLParser } from 'fast-xml-parser';
 import JSZip from 'jszip';
 import sharp from 'sharp';
-import { readEpubFile } from './reader.ts';
+import {
+  extractInternalSynopsisFromZip,
+  readEpubFile,
+  shouldRescueInternalSynopsis,
+} from './reader.ts';
 import type { FetchLike } from '../providers/appleBooks.ts';
 import { testDirectoryAccessPath } from '../utils/fsCheck.ts';
+import { isPathInsideDirectory } from '../utils/safeFileOps.ts';
 import type {
   AppSettings,
   BookDraft,
@@ -538,13 +543,35 @@ function updateManifestForCover(
   return opfXml.replace(originalManifest, updatedManifest);
 }
 
-function updateMetadataBlock(
+export function formatSeriesIndexTwoDigits(rawIndex: string): string {
+  const trimmed = rawIndex.trim().replace(',', '.');
+  if (!trimmed) return '';
+  const match = trimmed.match(/^0*(\d+)(?:\.(\d+))?$/);
+  if (match) {
+    const intPart = match[1].padStart(2, '0');
+    return match[2] ? `${intPart}.${match[2]}` : intPart;
+  }
+  return trimmed;
+}
+
+export function updateMetadataBlock(
   opfXml: string,
   draft: BookDraft,
-  uniqueIdentifierId: string,
-  coverItemIdToWrite: string | null
+  _uniqueIdentifierId: string = 'BookId',
+  coverItemIdToWrite: string | null = null
 ): string {
-  const metadataMatch = opfXml.match(/(<metadata\b[^>]*>)([\s\S]*?)(<\/metadata>)/i);
+  // Ensure <package> points unique-identifier to "BookId"
+  const normalizedOpfXml = opfXml.replace(/<package\b[^>]*>/i, (pkgOpenTag) => {
+    if (/\bunique-identifier\s*=\s*["'][^"']*["']/i.test(pkgOpenTag)) {
+      return pkgOpenTag.replace(
+        /\bunique-identifier\s*=\s*["'][^"']*["']/i,
+        'unique-identifier="BookId"'
+      );
+    }
+    return pkgOpenTag.replace(/>$/, ' unique-identifier="BookId">');
+  });
+
+  const metadataMatch = normalizedOpfXml.match(/(<metadata\b[^>]*>)([\s\S]*?)(<\/metadata>)/i);
   if (!metadataMatch) {
     throw new Error('El archivo OPF no contiene una sección <metadata> válida.');
   }
@@ -554,21 +581,12 @@ function updateMetadataBlock(
   const closeTag = metadataMatch[3];
 
   // Ensure dc and opf namespaces are present on <metadata> or <package>
-  if (!/xmlns:dc\s*=/i.test(opfXml)) {
+  if (!/xmlns:dc\s*=/i.test(normalizedOpfXml)) {
     openTag = openTag.replace(/>$/, ' xmlns:dc="http://purl.org/dc/elements/1.1/">');
   }
-  if (!/xmlns:opf\s*=/i.test(opfXml)) {
+  if (!/xmlns:opf\s*=/i.test(normalizedOpfXml)) {
     openTag = openTag.replace(/>$/, ' xmlns:opf="http://www.idpf.org/2007/opf">');
   }
-
-  // Collect IDs of elements we are replacing so we also purge stale EPUB 3 refines targeting them
-  const removedRefIds = new Set<string>();
-  const collectIds = (regex: RegExp) => {
-    for (const match of inner.matchAll(regex)) {
-      const idMatch = match[0].match(/\bid\s*=\s*["']([^"']+)["']/i);
-      if (idMatch?.[1]) removedRefIds.add(idMatch[1]);
-    }
-  };
 
   const titleTagRegex = /<(?:dc:)?title\b[^>]*>[\s\S]*?<\/(?:dc:)?title>/gi;
   const creatorTagRegex = /<(?:dc:)?creator\b[^>]*>[\s\S]*?<\/(?:dc:)?creator>/gi;
@@ -576,62 +594,77 @@ function updateMetadataBlock(
   const publisherTagRegex = /<(?:dc:)?publisher\b[^>]*>[\s\S]*?<\/(?:dc:)?publisher>/gi;
   const dateTagRegex = /<(?:dc:)?date\b[^>]*>[\s\S]*?<\/(?:dc:)?date>/gi;
   const languageTagRegex = /<(?:dc:)?language\b[^>]*>[\s\S]*?<\/(?:dc:)?language>/gi;
-  const belongsToColRegex =
-    /<meta\b[^>]*\bproperty\s*=\s*["']belongs-to-collection["'][^>]*>[\s\S]*?<\/meta>/gi;
+  const selfClosingDcRegex =
+    /<(?:dc:)?(?:title|creator|description|publisher|date|language|identifier)\b[^>]*\/>/gi;
 
-  collectIds(titleTagRegex);
-  collectIds(creatorTagRegex);
-  collectIds(belongsToColRegex);
-
-  // Remove replaced Dublin Core fields
+  // 1. Remove replaced Dublin Core fields
   inner = inner
     .replace(titleTagRegex, '')
     .replace(creatorTagRegex, '')
     .replace(descriptionTagRegex, '')
     .replace(publisherTagRegex, '')
     .replace(dateTagRegex, '')
-    .replace(languageTagRegex, '');
+    .replace(languageTagRegex, '')
+    .replace(selfClosingDcRegex, '');
 
-  // Remove ALL duplicate/conflicting EPUB 2 & EPUB 3 series tags
+  // 2. Remove Calibre <dc:contributor> traces (e.g., role="bkp" or mentioning calibre)
   inner = inner
-    .replace(/<meta\b[^>]*\bname\s*=\s*["']calibre:series(?:_index)?["'][^>]*\/>/gi, '')
-    .replace(/<meta\b[^>]*\bname\s*=\s*["']calibre:series(?:_index)?["'][^>]*>[\s\S]*?<\/meta>/gi, '')
-    .replace(belongsToColRegex, '')
-    .replace(/<meta\b[^>]*\bproperty\s*=\s*["'](?:collection-type|group-position)["'][^>]*>[\s\S]*?<\/meta>/gi, '');
+    .replace(/<(?:dc:)?contributor\b[^>]*>[\s\S]*?<\/(?:dc:)?contributor>/gi, (fullTag) => {
+      if (/\b(?:calibre|bkp)\b/i.test(fullTag)) {
+        return '';
+      }
+      return fullTag;
+    })
+    .replace(/<(?:dc:)?contributor\b[^>]*\/>/gi, (fullTag) => {
+      if (/\b(?:calibre|bkp)\b/i.test(fullTag)) {
+        return '';
+      }
+      return fullTag;
+    });
 
-  // Remove stale refines pointing to removed title/creator/collection IDs
-  for (const oldId of removedRefIds) {
-    const escaped = oldId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const refineRegex = new RegExp(
-      `<meta\\b[^>]*\\brefines\\s*=\\s*["']#${escaped}["'][^>]*>[\\s\\S]*?<\\/meta>`,
-      'gi'
+  // 3. Remove ALL old <dc:identifier> elements (calibre:*, duplicate uuid:*, kobo:*, google:*, amazon:*, goodreads:*, mobi-asin:*, old BookId, old ISBN)
+  // We will write a freshly generated urn:uuid:... in BookId and a single clean ISBN if present.
+  inner = inner.replace(/<(?:dc:)?identifier\b[^>]*>[\s\S]*?<\/(?:dc:)?identifier>/gi, '');
+
+  // 4. Remove ALL previous Calibre <meta> tags (calibre:timestamp, calibre:series, calibre:series_index, calibre:title_sort, calibre:author_link_map, calibre:rating, calibre:user_metadata*, etc.)
+  inner = inner
+    .replace(/<meta\b[^>]*\b(?:name|property)\s*=\s*["']calibre:[^"']*["'][^>]*\/>/gi, '')
+    .replace(
+      /<meta\b[^>]*\b(?:name|property)\s*=\s*["']calibre:[^"']*["'][^>]*>[\s\S]*?<\/meta>/gi,
+      ''
     );
-    inner = inner.replace(refineRegex, '');
+
+  // 5. Remove ALL old EPUB 3 series/collection and sorting <meta> tags
+  inner = inner
+    .replace(
+      /<meta\b[^>]*\bproperty\s*=\s*["'](?:belongs-to-collection|collection-type|group-position|file-as|title-type)["'][^>]*>[\s\S]*?<\/meta>/gi,
+      ''
+    )
+    .replace(
+      /<meta\b[^>]*\bproperty\s*=\s*["'](?:belongs-to-collection|collection-type|group-position|file-as|title-type)["'][^>]*\/>/gi,
+      ''
+    );
+
+  // 6. Remove any orphaned <meta refines="..."> whose target #id no longer exists on any remaining element in <metadata>
+  const remainingElementIds = new Set<string>();
+  for (const idMatch of inner.matchAll(
+    /<(?!meta\b)[a-zA-Z0-9:_-]+\b[^>]*\bid\s*=\s*["']([^"']+)["'][^>]*>/gi
+  )) {
+    if (idMatch[1]) remainingElementIds.add(idMatch[1].trim());
+  }
+  for (const metaIdMatch of inner.matchAll(
+    /<meta\b(?![^>]*\brefines\s*=)[^>]*\bid\s*=\s*["']([^"']+)["'][^>]*>/gi
+  )) {
+    if (metaIdMatch[1]) remainingElementIds.add(metaIdMatch[1].trim());
   }
 
-  // Handle ISBN identifiers without breaking <package unique-identifier="...">
-  const cleanIsbn = draft.isbn.trim();
-  let uniqueIdAlreadyMatchesIsbn = false;
-  inner = inner.replace(/<(?:dc:)?identifier\b[^>]*>[\s\S]*?<\/(?:dc:)?identifier>/gi, (fullTag) => {
-    const idMatch = fullTag.match(/\bid\s*=\s*["']([^"']+)["']/i);
-    const isUniqueId = Boolean(uniqueIdentifierId && idMatch?.[1] === uniqueIdentifierId);
-    const isIsbnTag =
-      /\bscheme\s*=\s*["'][^"']*isbn[^"']*["']/i.test(fullTag) ||
-      />[\s]*urn:isbn:/i.test(fullTag);
-
-    if (isUniqueId) {
-      if (isIsbnTag && cleanIsbn) {
-        uniqueIdAlreadyMatchesIsbn = true;
-        return `<dc:identifier id="${escapeXml(uniqueIdentifierId)}" opf:scheme="ISBN">${escapeXml(cleanIsbn)}</dc:identifier>`;
-      }
-      return fullTag; // Always preserve package unique-identifier
-    }
-
-    if (isIsbnTag) {
-      return ''; // Remove old non-unique ISBN tags so we write one clean ISBN
-    }
-    return fullTag;
-  });
+  inner = inner
+    .replace(/<meta\b[^>]*\brefines\s*=\s*["']#?([^"']+)["'][^>]*>[\s\S]*?<\/meta>/gi, (fullTag, targetId: string) => {
+      return remainingElementIds.has(targetId.trim()) ? fullTag : '';
+    })
+    .replace(/<meta\b[^>]*\brefines\s*=\s*["']#?([^"']+)["'][^>]*\/>/gi, (fullTag, targetId: string) => {
+      return remainingElementIds.has(targetId.trim()) ? fullTag : '';
+    });
 
   // Replace <meta name="cover" .../> if we are explicitly setting/updating the cover item ID
   if (coverItemIdToWrite) {
@@ -643,8 +676,26 @@ function updateMetadataBlock(
   // Build new clean metadata block lines
   const injected: string[] = [];
 
+  // Regenerate a clean urn:uuid:... in BookId to avoid cache collisions in Calibre
+  const freshBookUuid = crypto.randomUUID();
+  injected.push(`    <dc:identifier id="BookId">urn:uuid:${freshBookUuid}</dc:identifier>`);
+
   const cleanTitle = draft.title.trim() || 'Sin título';
+  const cleanSeries = draft.series.trim();
+  const cleanSeriesIndex = draft.seriesIndex.trim().replace(',', '.');
+  const effectiveIndex = cleanSeries ? cleanSeriesIndex || '1' : '';
+  const paddedSeriesIndex = effectiveIndex ? formatSeriesIndexTwoDigits(effectiveIndex) : '';
+  const titleSortValue = cleanSeries
+    ? `${cleanSeries} ${paddedSeriesIndex} - ${cleanTitle}`
+    : cleanTitle;
+
   injected.push(`    <dc:title id="epubprep-title">${escapeXml(cleanTitle)}</dc:title>`);
+  injected.push(
+    `    <meta refines="#epubprep-title" property="file-as">${escapeXml(titleSortValue)}</meta>`
+  );
+  injected.push(
+    `    <meta name="calibre:title_sort" content="${escapeXml(titleSortValue)}" />`
+  );
 
   const authorsList = draft.author
     .split(/\s*,\s*/)
@@ -670,15 +721,14 @@ function updateMetadataBlock(
   if (draft.date.trim()) {
     injected.push(`    <dc:date>${escapeXml(draft.date.trim())}</dc:date>`);
   }
-  if (cleanIsbn && !uniqueIdAlreadyMatchesIsbn) {
+
+  const cleanIsbn = draft.isbn.trim();
+  if (cleanIsbn) {
     injected.push(`    <dc:identifier opf:scheme="ISBN">${escapeXml(cleanIsbn)}</dc:identifier>`);
   }
 
   // Dual Series Standard: EPUB 2 (Calibre) + EPUB 3 (belongs-to-collection)
-  const cleanSeries = draft.series.trim();
-  const cleanSeriesIndex = draft.seriesIndex.trim().replace(',', '.');
   if (cleanSeries) {
-    const effectiveIndex = cleanSeriesIndex || '1';
     // EPUB 2
     injected.push(`    <meta name="calibre:series" content="${escapeXml(cleanSeries)}" />`);
     injected.push(
@@ -710,7 +760,7 @@ function updateMetadataBlock(
     .join('\n');
 
   const replacement = `${openTag}\n${combinedInner}\n  ${closeTag}`;
-  return opfXml.replace(metadataMatch[0], replacement);
+  return normalizedOpfXml.replace(metadataMatch[0], replacement);
 }
 
 async function resolveUniqueDestinationPath(destDir: string, fileName: string): Promise<string> {
@@ -799,7 +849,37 @@ export async function processAndExportSingleBook(
     const existingCover = locateExistingCoverItem(metas, manifestItems);
     const coverMetaId = coverPlan?.coverItemId ?? existingCover?.id ?? null;
 
-    opfXml = updateMetadataBlock(opfXml, draft, uniqueIdentifierId, coverMetaId);
+    // Rescue clean internal synopsis if draft.description is empty, English (in a Spanish book), or contaminated
+    let effectiveDescription = draft.description.trim();
+    const effectiveLang = draft.language.trim() || book.language || 'es';
+    const effectiveTitle = draft.title.trim() || book.title;
+    const rescueCheck = shouldRescueInternalSynopsis(
+      effectiveDescription,
+      effectiveLang,
+      effectiveTitle
+    );
+    if (rescueCheck.shouldRescue) {
+      const rescuedSynopsis = await extractInternalSynopsisFromZip(inZip, {
+        bookTitle: effectiveTitle,
+        bookAuthor: draft.author.trim() || book.authorDisplay,
+        bookLanguage: effectiveLang,
+      });
+      if (rescuedSynopsis) {
+        effectiveDescription = rescuedSynopsis;
+      } else if (
+        rescueCheck.reason === 'english_in_spanish_book' ||
+        rescueCheck.reason === 'contaminated'
+      ) {
+        effectiveDescription = '';
+      }
+    }
+
+    const effectiveDraft: BookDraft = {
+      ...draft,
+      description: effectiveDescription,
+    };
+
+    opfXml = updateMetadataBlock(opfXml, effectiveDraft, uniqueIdentifierId, coverMetaId);
 
     // Build brand-new EPUB ZIP with mimetype FIRST and UNCOMPRESSED (STORE)
     const outZip = new JSZip();
@@ -968,14 +1048,51 @@ export async function exportApprovedBatch(
     settings: AppSettings;
     fetchFn?: FetchLike;
     onProgress?: (event: ExportProgressEvent) => void;
+    duplicatesBaseDir?: string;
+    excludedFilePaths?: Iterable<string>;
+    excludedBookIds?: Iterable<string>;
   }
 ): Promise<ExportBatchSummary> {
   const results: ExportBookResult[] = [];
   const total = items.length;
+  const excludedPathSet = new Set<string>(
+    Array.from(options.excludedFilePaths ?? []).map((p) => path.resolve(p).toLowerCase())
+  );
+  const excludedIdSet = new Set<string>(options.excludedBookIds ?? []);
+  const duplicatesBaseDir = options.duplicatesBaseDir?.trim() || '';
 
   for (let i = 0; i < total; i++) {
     const item = items[i];
     const bookTitle = item.draft.title.trim() || item.book.title || item.book.fileName;
+    const resolvedSource = item.book.filePath ? path.resolve(item.book.filePath) : '';
+
+    const isQuarantined =
+      excludedIdSet.has(item.book.id) ||
+      (resolvedSource && excludedPathSet.has(resolvedSource.toLowerCase())) ||
+      (duplicatesBaseDir &&
+        resolvedSource &&
+        isPathInsideDirectory(resolvedSource, duplicatesBaseDir));
+
+    if (isQuarantined) {
+      const blockedMessage =
+        'Bloqueado por seguridad: este archivo fue marcado como duplicado descartado o se encuentra en la carpeta de duplicados y jamás se copia al NAS.';
+      options.onProgress?.({
+        bookId: item.book.id,
+        bookTitle,
+        index: i + 1,
+        total,
+        stage: 'error',
+        message: blockedMessage,
+      });
+      results.push({
+        bookId: item.book.id,
+        sourcePath: item.book.filePath,
+        ok: false,
+        stage: 'error',
+        error: blockedMessage,
+      });
+      continue;
+    }
 
     const result = await processAndExportSingleBook(item, {
       settings: options.settings,

@@ -1,6 +1,8 @@
 import { Fragment, type ReactNode, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
+  ArrowLeftRight,
   BookOpen,
   Check,
   CheckCircle2,
@@ -17,10 +19,12 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Trash2,
   User,
   Wand2,
   X,
 } from 'lucide-react';
+import type { SeriesCleanupConfirmOptions } from '../hooks/useAssistant.ts';
 import { MASCOT_SIZE_PX } from '../lib/mascotState.ts';
 import type {
   AiChatMessage,
@@ -28,10 +32,16 @@ import type {
   AiPendingConfirmation,
   AiPersonaMode,
   AiSettingsView,
+  DuplicateDestinationMode,
+  DuplicateQuarantineConfig,
   LocalLibraryAccessConfig,
   MascotSize,
   MascotState,
   ProactiveSuggestion,
+  SeriesCleanupDiscardItem,
+  SeriesCleanupKeepItem,
+  SeriesCleanupPlan,
+  WorkbenchCleanupPlan,
 } from '../types/epub.ts';
 
 export interface AssistantCloudProps {
@@ -48,13 +58,21 @@ export interface AssistantCloudProps {
   lastError: string | null;
   proactiveSuggestions: ProactiveSuggestion[];
   localLibraryAccess?: LocalLibraryAccessConfig;
+  duplicateQuarantineConfig?: DuplicateQuarantineConfig;
   onSendMessage: (message: string) => void;
   onRunAutoOptimize: () => void;
   onConfirmAction: (messageId: string, confirmation: AiPendingConfirmation) => void;
+  onConfirmSeriesCleanup?: (
+    messageId: string,
+    confirmation: AiPendingConfirmation,
+    options: SeriesCleanupConfirmOptions
+  ) => void;
   onCancelAction: (messageId: string) => void;
   onPickLocalLibraryTarget?: (
     mode?: 'directory' | 'sqlite'
   ) => Promise<LocalLibraryAccessConfig | null> | void;
+  onPickDuplicateBaseDir?: () => Promise<DuplicateQuarantineConfig | null> | void;
+  onOpenLocalFolder?: (folderPath: string) => void;
   onResolveLibraryAccessPrompt?: (
     messageId: string,
     prompt: AiLibraryAccessPrompt,
@@ -313,6 +331,523 @@ function AssistantMessageContent({
   return <div className="min-w-0 space-y-2">{blocks}</div>;
 }
 
+interface SeriesCleanupConfirmationCardProps {
+  messageId: string;
+  confirmation: AiPendingConfirmation;
+  plan: SeriesCleanupPlan;
+  duplicateQuarantineConfig?: DuplicateQuarantineConfig;
+  isThinking: boolean;
+  onConfirmSeriesCleanup?: (
+    messageId: string,
+    confirmation: AiPendingConfirmation,
+    options: SeriesCleanupConfirmOptions
+  ) => void;
+  onConfirmAction: (messageId: string, confirmation: AiPendingConfirmation) => void;
+  onCancelAction: (messageId: string) => void;
+  onPickDuplicateBaseDir?: () => Promise<DuplicateQuarantineConfig | null> | void;
+  onOpenLocalFolder?: (folderPath: string) => void;
+}
+
+function SeriesCleanupConfirmationCard({
+  messageId,
+  confirmation,
+  plan,
+  duplicateQuarantineConfig,
+  isThinking,
+  onConfirmSeriesCleanup,
+  onConfirmAction,
+  onCancelAction,
+  onPickDuplicateBaseDir,
+  onOpenLocalFolder,
+}: SeriesCleanupConfirmationCardProps) {
+  const [keepItems, setKeepItems] = useState<SeriesCleanupKeepItem[]>(() => plan.keepItems);
+  const [discardItems, setDiscardItems] = useState<SeriesCleanupDiscardItem[]>(
+    () => plan.discardItems
+  );
+  const [destinationMode, setDestinationMode] = useState<DuplicateDestinationMode>(
+    () => duplicateQuarantineConfig?.mode ?? plan.suggestedDestinationMode
+  );
+  const [pickedBaseDir, setPickedBaseDir] = useState<string>('');
+  const [isPickingDir, setIsPickingDir] = useState(false);
+
+  const effectiveBaseDir = (
+    pickedBaseDir ||
+    duplicateQuarantineConfig?.baseDir ||
+    plan.suggestedBaseDir ||
+    ''
+  ).trim();
+
+  const needsBaseDir =
+    destinationMode === 'folder' && discardItems.length > 0 && !effectiveBaseDir;
+
+  const handleSwapCopy = (discard: SeriesCleanupDiscardItem) => {
+    const keepIdx = keepItems.findIndex(
+      (k) =>
+        (discard.groupKey && k.groupKey && k.groupKey === discard.groupKey) ||
+        (discard.duplicateOfBookId && k.bookId === discard.duplicateOfBookId)
+    );
+    if (keepIdx < 0) return;
+
+    const previousKeep = keepItems[keepIdx];
+    const promotedKeep: SeriesCleanupKeepItem = {
+      bookId: discard.bookId,
+      fileName: discard.fileName,
+      filePath: discard.filePath,
+      originalTitle: discard.title,
+      cleanTitle: previousKeep.cleanTitle,
+      author: previousKeep.author || discard.author,
+      series: previousKeep.series,
+      seriesIndex: previousKeep.seriesIndex,
+      canonicalKey: previousKeep.canonicalKey,
+      groupKey: previousKeep.groupKey ?? discard.groupKey,
+      coverSummary: discard.coverSummary,
+      fileSizeKb: discard.fileSizeKb,
+      qualityScore: discard.qualityScore,
+      keepReason: 'Seleccionada manualmente por el usuario',
+    };
+
+    const demotedDiscard: SeriesCleanupDiscardItem = {
+      bookId: previousKeep.bookId,
+      fileName: previousKeep.fileName,
+      filePath: previousKeep.filePath,
+      title: previousKeep.originalTitle || previousKeep.cleanTitle,
+      author: previousKeep.author,
+      series: previousKeep.series || null,
+      seriesIndex: previousKeep.seriesIndex || null,
+      canonicalKey: previousKeep.canonicalKey,
+      groupKey: previousKeep.groupKey ?? discard.groupKey,
+      duplicateOfBookId: promotedKeep.bookId,
+      duplicateOfTitle: promotedKeep.cleanTitle,
+      reason: 'Intercambiada manualmente por el usuario',
+      isDamaged: false,
+      coverSummary: previousKeep.coverSummary,
+      fileSizeKb: previousKeep.fileSizeKb,
+      qualityScore: previousKeep.qualityScore,
+    };
+
+    setKeepItems((prev) => prev.map((item, idx) => (idx === keepIdx ? promotedKeep : item)));
+    setDiscardItems((prev) =>
+      prev.map((item) => (item.bookId === discard.bookId ? demotedDiscard : item))
+    );
+  };
+
+  const handleKeepBoth = (discard: SeriesCleanupDiscardItem) => {
+    setDiscardItems((prev) => prev.filter((item) => item.bookId !== discard.bookId));
+    setKeepItems((prev) => [
+      ...prev,
+      {
+        bookId: discard.bookId,
+        fileName: discard.fileName,
+        filePath: discard.filePath,
+        originalTitle: discard.title,
+        cleanTitle: discard.title,
+        author: discard.author,
+        series: discard.series || plan.seriesName,
+        seriesIndex: discard.seriesIndex || '',
+        canonicalKey: discard.canonicalKey,
+        groupKey: discard.groupKey,
+        coverSummary: discard.coverSummary,
+        fileSizeKb: discard.fileSizeKb,
+        qualityScore: discard.qualityScore,
+        keepReason: 'Conservada manualmente por el usuario',
+      },
+    ]);
+  };
+
+  const handlePickBaseDirClick = async () => {
+    if (!onPickDuplicateBaseDir || isPickingDir) return;
+    setIsPickingDir(true);
+    try {
+      const updated = await onPickDuplicateBaseDir();
+      if (updated && typeof updated.baseDir === 'string' && updated.baseDir.trim()) {
+        setPickedBaseDir(updated.baseDir.trim());
+      }
+    } finally {
+      setIsPickingDir(false);
+    }
+  };
+
+  const handleConfirmClick = () => {
+    if (onConfirmSeriesCleanup) {
+      onConfirmSeriesCleanup(messageId, confirmation, {
+        destinationMode,
+        baseDir: effectiveBaseDir,
+        finalKeepItems: keepItems,
+        finalDiscardItems: discardItems,
+      });
+    } else {
+      onConfirmAction(messageId, confirmation);
+    }
+  };
+
+  const isPending = confirmation.status === 'pending';
+
+  return (
+    <div
+      className="w-full rounded-xl border border-[#C98A3A] bg-[#FDF6E7] p-3.5 text-[15px] leading-relaxed dark:border-[#7B5220] dark:bg-[#2C2012]"
+      data-testid="series-cleanup-confirmation-card"
+    >
+      <div className="flex items-start gap-2.5">
+        <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-[#9A5B13] dark:text-[#F0C178]" />
+        <div className="min-w-0 flex-1 space-y-2.5">
+          <div>
+            <p className="text-[15px] font-bold text-[#5E3409] dark:text-[#F5CF92]">
+              {confirmation.title}
+            </p>
+            <p className="mt-0.5 text-[14px] font-semibold text-[#7C4C17] dark:text-[#E7C997]">
+              {plan.confirmationQuestion}
+            </p>
+          </div>
+
+          {/* Books to keep & order */}
+          {keepItems.length > 0 && (
+            <div className="rounded-lg border border-[#D9C7A3] bg-[#FFFDF8] p-2.5 dark:border-[#523E21] dark:bg-[#1F1810]">
+              <p className="mb-1.5 text-[12px] font-bold uppercase tracking-wide text-[#1F4E43] dark:text-[#7FD1BA]">
+                Se conservan y ordenan ({keepItems.length})
+              </p>
+              <ol className="space-y-1.5">
+                {keepItems.map((item, idx) => (
+                  <li
+                    key={item.bookId}
+                    className="rounded-md border border-[#EAE2D3] bg-[#FAF6EC] px-2.5 py-1.5 dark:border-[#3A3022] dark:bg-[#261F17]"
+                  >
+                    <p className="text-[13.5px] font-semibold text-[#1E1B18] dark:text-[#F3EEE5] break-words">
+                      <span className="mr-1.5 font-mono text-[12px] font-bold text-[#1F4E43] dark:text-[#7FD1BA]">
+                        #{item.seriesIndex || idx + 1}
+                      </span>
+                      {item.cleanTitle}
+                    </p>
+                    <p className="mt-0.5 text-[12px] text-[#665C50] dark:text-[#B5AA9A] break-words">
+                      {item.fileName} · {item.coverSummary}
+                    </p>
+                  </li>
+                ))}
+              </ol>
+            </div>
+          )}
+
+          {/* Duplicates to quarantine / trash */}
+          {discardItems.length > 0 && (
+            <div className="rounded-lg border border-[#E0B89C] bg-[#FFF9F4] p-2.5 dark:border-[#633C24] dark:bg-[#241812]">
+              <p className="mb-1.5 text-[12px] font-bold uppercase tracking-wide text-[#92400E] dark:text-[#F4B886]">
+                Duplicados a apartar ({discardItems.length})
+              </p>
+              <ul className="space-y-2">
+                {discardItems.map((item) => {
+                  const hasCounterpart = keepItems.some(
+                    (k) =>
+                      (item.groupKey && k.groupKey && k.groupKey === item.groupKey) ||
+                      (item.duplicateOfBookId && k.bookId === item.duplicateOfBookId)
+                  );
+                  return (
+                    <li
+                      key={item.bookId}
+                      className="rounded-md border border-[#EBD1BE] bg-[#FFFDFB] px-2.5 py-2 dark:border-[#4D3020] dark:bg-[#1C1410]"
+                    >
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[13.5px] font-semibold text-[#2E1E14] dark:text-[#F3E4D7] break-words">
+                          {item.fileName || item.title}
+                        </span>
+                        {item.isDamaged && (
+                          <span className="rounded border border-[#D9827C] bg-[#FBEAE8] px-1.5 py-0.5 text-[10.5px] font-bold text-[#8E2620] dark:border-[#7B332E] dark:bg-[#3A1917] dark:text-[#F5B0AB]">
+                            Copia dañada
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-0.5 text-[12px] text-[#78543A] dark:text-[#CFB29B] break-words">
+                        {item.reason} · {item.coverSummary}
+                        {item.fileSizeKb > 0 ? ` · ${item.fileSizeKb} KB` : ''}
+                      </p>
+                      {isPending && (
+                        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                          {hasCounterpart && !item.isDamaged && (
+                            <button
+                              type="button"
+                              onClick={() => handleSwapCopy(item)}
+                              className="inline-flex items-center gap-1 rounded border border-[#CBBFA9] bg-[#F6EFE2] px-2 py-0.5 text-[11.5px] font-semibold text-[#3C3329] hover:bg-[#ECE1CE] dark:border-[#4D4234] dark:bg-[#2B241C] dark:text-[#E5DACB] dark:hover:bg-[#362E24]"
+                            >
+                              <ArrowLeftRight className="h-3 w-3" />
+                              Conservar esta copia
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleKeepBoth(item)}
+                            className="inline-flex items-center gap-1 rounded border border-[#D4CBB9] bg-transparent px-2 py-0.5 text-[11.5px] font-medium text-[#5C5347] hover:bg-[#F3ECE0] dark:border-[#463D33] dark:text-[#BFB5A6] dark:hover:bg-[#2A231C]"
+                          >
+                            No apartar
+                          </button>
+                        </div>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          )}
+
+          {/* Split-volume notice */}
+          {plan.splitVolumeWarnings.length > 0 && (
+            <div className="flex items-start gap-2 rounded-lg border border-[#D9C08B] bg-[#FAF1DB] px-2.5 py-2 text-[12.5px] font-medium text-[#6B4510] dark:border-[#6A5123] dark:bg-[#261D0F] dark:text-[#E6C589]">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <div className="min-w-0 space-y-0.5">
+                {plan.splitVolumeWarnings.map((warning, i) => (
+                  <p key={i}>{warning}</p>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Destination selector & action buttons */}
+          {isPending ? (
+            <div className="space-y-2.5 pt-0.5">
+              {discardItems.length > 0 && (
+                <div className="space-y-1.5">
+                  <p className="text-[12px] font-bold text-[#5E3409] dark:text-[#F5CF92]">
+                    Destino para duplicados apartados (nunca se copian al NAS):
+                  </p>
+                  <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                    <button
+                      type="button"
+                      onClick={() => setDestinationMode('folder')}
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-left text-[12.5px] font-semibold transition-colors ${
+                        destinationMode === 'folder'
+                          ? 'border-[#1F4E43] bg-[#EAF2EF] text-[#173D34] dark:border-[#5AB39C] dark:bg-[#192F29] dark:text-[#88DEC6]'
+                          : 'border-[#D9C7A3] bg-[#FFFDF8] text-[#5C4930] hover:bg-[#F6EBD4] dark:border-[#523E21] dark:bg-[#1F1810] dark:text-[#D5BC96]'
+                      }`}
+                    >
+                      <FolderOpen className="h-3.5 w-3.5 shrink-0" />
+                      <span className="truncate">Carpeta «{plan.sagaFolderName}»</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDestinationMode('trash')}
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-left text-[12.5px] font-semibold transition-colors ${
+                        destinationMode === 'trash'
+                          ? 'border-[#9A3412] bg-[#FEF0E6] text-[#7C2D12] dark:border-[#C26A3D] dark:bg-[#331E15] dark:text-[#F7B997]'
+                          : 'border-[#D9C7A3] bg-[#FFFDF8] text-[#5C4930] hover:bg-[#F6EBD4] dark:border-[#523E21] dark:bg-[#1F1810] dark:text-[#D5BC96]'
+                      }`}
+                    >
+                      <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                      <span>Enviar a la Papelera</span>
+                    </button>
+                  </div>
+
+                  {destinationMode === 'folder' && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#DFCCA8] bg-[#FFFDF8] px-2.5 py-1.5 text-[12px] dark:border-[#523E21] dark:bg-[#1D1710]">
+                      <span className="min-w-0 flex-1 truncate font-mono text-[#4B3B26] dark:text-[#D7C09C]">
+                        {effectiveBaseDir
+                          ? `${effectiveBaseDir}/${plan.sagaFolderName}`
+                          : 'Elige una carpeta base local (se guarda solo en tu equipo)'}
+                      </span>
+                      {onPickDuplicateBaseDir && (
+                        <button
+                          type="button"
+                          disabled={isPickingDir}
+                          onClick={() => void handlePickBaseDirClick()}
+                          className="inline-flex shrink-0 items-center gap-1 rounded border border-[#1F4E43] bg-[#EAF2EF] px-2 py-0.5 text-[11.5px] font-semibold text-[#1F4E43] hover:bg-[#DCEBE5] disabled:opacity-50 dark:border-[#5AB39C] dark:bg-[#192F29] dark:text-[#88DEC6]"
+                        >
+                          <FolderOpen className="h-3 w-3" />
+                          {effectiveBaseDir ? 'Cambiar carpeta' : 'Elegir carpeta base'}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                <button
+                  type="button"
+                  disabled={isThinking || needsBaseDir}
+                  onClick={handleConfirmClick}
+                  data-testid="confirm-series-cleanup-btn"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#1F4E43] px-3 py-1.5 text-[13px] font-semibold text-[#FAF7F0] hover:bg-[#173D34] disabled:cursor-not-allowed disabled:opacity-50 dark:bg-[#2A6859] dark:hover:bg-[#337B6A]"
+                >
+                  <Check className="h-3.5 w-3.5" />
+                  {discardItems.length > 0
+                    ? 'Sí, ordenar y apartar duplicados'
+                    : 'Sí, ordenar la saga'}
+                </button>
+                <button
+                  type="button"
+                  disabled={isThinking}
+                  onClick={() => onCancelAction(messageId)}
+                  className="rounded-lg border border-[#CFC5B4] bg-[#F8F3E8] px-3 py-1.5 text-[13px] font-semibold text-[#4C443B] hover:bg-[#ECE4D5] dark:border-[#4A4035] dark:bg-[#241E18] dark:text-[#D5CCC0]"
+                >
+                  Cancelar
+                </button>
+              </div>
+            </div>
+          ) : confirmation.status === 'confirmed' ? (
+            <div className="space-y-1.5 pt-0.5">
+              <p className="text-[14px] font-bold text-[#1F4E43] dark:text-[#7FD1BA]">
+                ✓ {confirmation.executionResult?.summary || 'Saga ordenada y duplicados apartados.'}
+              </p>
+              {confirmation.executionResult?.targetFolderPath && onOpenLocalFolder && (
+                <button
+                  type="button"
+                  onClick={() => onOpenLocalFolder(confirmation.executionResult!.targetFolderPath!)}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[#B3CCC3] bg-[#EAF2EF] px-2.5 py-1 text-[12.5px] font-semibold text-[#1F4E43] hover:bg-[#DCEBE5] dark:border-[#32594E] dark:bg-[#1A2D28] dark:text-[#7FD1BA]"
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  Abrir carpeta de duplicados
+                </button>
+              )}
+            </div>
+          ) : (
+            <p className="pt-0.5 text-[13.5px] font-semibold text-[#7C4C17] dark:text-[#DEC08D]">
+              Acción cancelada. No se movió ni modificó ningún archivo.
+            </p>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+interface WorkbenchCleanupConfirmationCardProps {
+  messageId: string;
+  confirmation: AiPendingConfirmation;
+  plan: WorkbenchCleanupPlan;
+  isThinking: boolean;
+  onConfirmAction: (messageId: string, confirmation: AiPendingConfirmation) => void;
+  onCancelAction: (messageId: string) => void;
+}
+
+function WorkbenchCleanupConfirmationCard({
+  messageId,
+  confirmation,
+  plan,
+  isThinking,
+  onConfirmAction,
+  onCancelAction,
+}: WorkbenchCleanupConfirmationCardProps) {
+  const isPending = confirmation.status === 'pending';
+
+  return (
+    <div
+      className="w-full rounded-xl border border-[#C6D8D2] bg-[#F2F7F5] p-3.5 text-[15px] leading-relaxed dark:border-[#2C4F45] dark:bg-[#182622]"
+      data-testid="workbench-cleanup-confirmation-card"
+    >
+      <div className="flex items-start gap-2.5">
+        <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[#1F4E43] dark:text-[#7FD1BA]" />
+        <div className="min-w-0 flex-1 space-y-2.5">
+          <div>
+            <p className="text-[15px] font-bold text-[#183E35] dark:text-[#86D5BE]">
+              {confirmation.title}
+            </p>
+            <p className="mt-0.5 text-[14px] font-semibold text-[#2E574C] dark:text-[#B9DCD2]">
+              {plan.confirmationQuestion}
+            </p>
+          </div>
+
+          {/* Completed & exported books leaving the workbench */}
+          {plan.completedToClear.length > 0 && (
+            <div className="rounded-lg border border-[#B8D2C8] bg-[#FAFDFB] p-2.5 dark:border-[#2C5549] dark:bg-[#131F1C]">
+              <p className="mb-1.5 text-[12px] font-bold uppercase tracking-wide text-[#1F4E43] dark:text-[#7FD1BA]">
+                Salen de la mesa — siguen guardados en tu colección y NAS ({plan.completedToClear.length})
+              </p>
+              <ul className="space-y-1.5">
+                {plan.completedToClear.map((item) => (
+                  <li
+                    key={item.bookId}
+                    className="rounded-md border border-[#DCEAE4] bg-[#F3F8F5] px-2.5 py-1.5 dark:border-[#264139] dark:bg-[#192824]"
+                  >
+                    <p className="text-[13.5px] font-semibold text-[#1E1B18] dark:text-[#F3EEE5] break-words">
+                      {item.series ? (
+                        <span className="mr-1.5 font-mono text-[12px] font-bold text-[#1F4E43] dark:text-[#7FD1BA]">
+                          {item.series}
+                          {item.seriesIndex ? ` #${item.seriesIndex}` : ''} ·
+                        </span>
+                      ) : null}
+                      {item.title}
+                    </p>
+                    <p className="mt-0.5 text-[12px] text-[#4C655D] dark:text-[#A3C2B8] break-words">
+                      {item.author} · {item.fileName} · Editado y en NAS
+                    </p>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {/* Pending books staying on the workbench */}
+          <div className="rounded-lg border border-[#DFCCA8] bg-[#FFFDF8] p-2.5 dark:border-[#523E21] dark:bg-[#1F1810]">
+            <p className="mb-1.5 text-[12px] font-bold uppercase tracking-wide text-[#7C4C17] dark:text-[#F0C178]">
+              Se quedan en la mesa — pendientes ({plan.remainingOnWorkbench.length})
+            </p>
+            {plan.remainingOnWorkbench.length > 0 ? (
+              <ul className="space-y-1.5">
+                {plan.remainingOnWorkbench.map((item) => (
+                  <li
+                    key={item.bookId}
+                    className="rounded-md border border-[#EAE2D3] bg-[#FAF6EC] px-2.5 py-1.5 dark:border-[#3A3022] dark:bg-[#261F17]"
+                  >
+                    <p className="text-[13.5px] font-semibold text-[#1E1B18] dark:text-[#F3EEE5] break-words">
+                      {item.series ? (
+                        <span className="mr-1.5 font-mono text-[12px] font-bold text-[#7C4C17] dark:text-[#F0C178]">
+                          {item.series}
+                          {item.seriesIndex ? ` #${item.seriesIndex}` : ''} ·
+                        </span>
+                      ) : null}
+                      {item.title}
+                    </p>
+                    <p className="mt-0.5 text-[12px] text-[#665C50] dark:text-[#B5AA9A] break-words">
+                      {item.author} ·{' '}
+                      {!item.isEdited
+                        ? 'En edición (sin cambios aplicados aún)'
+                        : 'Editado · Pendiente de exportar al NAS'}
+                    </p>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="text-[12.5px] font-medium text-[#665C50] dark:text-[#B5AA9A]">
+                No hay otros libros pendientes; la mesa quedará despejada para nuevos lotes.
+              </p>
+            )}
+          </div>
+
+          {isPending ? (
+            <div className="flex flex-wrap items-center gap-2 pt-0.5">
+              <button
+                type="button"
+                disabled={isThinking || plan.completedToClear.length === 0}
+                onClick={() => onConfirmAction(messageId, confirmation)}
+                data-testid="confirm-workbench-cleanup-btn"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#1F4E43] px-3 py-1.5 text-[13px] font-semibold text-[#FAF7F0] hover:bg-[#173D34] disabled:cursor-not-allowed disabled:opacity-50 dark:bg-[#2A6859] dark:hover:bg-[#337B6A]"
+              >
+                <Check className="h-3.5 w-3.5" />
+                Sí, limpiar y dejar pendientes
+              </button>
+              <button
+                type="button"
+                disabled={isThinking}
+                onClick={() => onCancelAction(messageId)}
+                data-testid="cancel-workbench-cleanup-btn"
+                className="rounded-lg border border-[#CFC5B4] bg-[#F8F3E8] px-3 py-1.5 text-[13px] font-semibold text-[#4C443B] hover:bg-[#ECE4D5] dark:border-[#4A4035] dark:bg-[#241E18] dark:text-[#D5CCC0]"
+              >
+                Mantener todo en la mesa
+              </button>
+            </div>
+          ) : confirmation.status === 'confirmed' ? (
+            <p className="pt-0.5 text-[14px] font-bold text-[#1F4E43] dark:text-[#7FD1BA]">
+              ✓{' '}
+              {confirmation.workbenchExecutionResult?.summary ||
+                'Mesa despejada. Tus libros completados siguen intactos en tu colección y en el NAS.'}
+            </p>
+          ) : (
+            <p className="pt-0.5 text-[13.5px] font-semibold text-[#5C5347] dark:text-[#B8AEA0]">
+              Se mantuvieron todos los libros en la mesa de trabajo.
+            </p>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /**
  * Floating context cloud anchored directly above the animated worm mascot.
  * Replaces the temporary slide-over drawer from Prompt 4, connecting directly to
@@ -332,11 +867,15 @@ export function AssistantCloud({
   lastError,
   proactiveSuggestions,
   localLibraryAccess,
+  duplicateQuarantineConfig,
   onSendMessage,
   onRunAutoOptimize,
   onConfirmAction,
+  onConfirmSeriesCleanup,
   onCancelAction,
   onPickLocalLibraryTarget,
+  onPickDuplicateBaseDir,
+  onOpenLocalFolder,
   onResolveLibraryAccessPrompt,
   onOpenHttpsUrl,
   onDismissError,
@@ -694,59 +1233,82 @@ export function AssistantCloud({
                 </div>
               )}
 
-              {/* Mandatory 1-click confirmation card for discard_duplicates & prepare_nas_export */}
-              {msg.pendingConfirmation && (
-                <div
-                  className="w-full rounded-lg border border-[#C98A3A] bg-[#FDF6E7] p-3 text-xs dark:border-[#7B5220] dark:bg-[#2C2012]"
-                  data-testid="assistant-confirmation-card"
-                >
-                  <div className="flex items-start gap-2">
-                    <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-[#9A5B13] dark:text-[#F0C178]" />
-                    <div className="min-w-0 flex-1 space-y-1.5">
-                      <p className="font-semibold text-[#5E3409] dark:text-[#F5CF92]">
-                        {msg.pendingConfirmation.title}
-                      </p>
-                      <p className="text-[11px] leading-snug text-[#7C4C17] dark:text-[#DEC08D]">
-                        {msg.pendingConfirmation.summary}
-                      </p>
-                      {msg.pendingConfirmation.details.length > 0 && (
-                        <ul className="space-y-0.5 text-[11px] text-[#6B4214] dark:text-[#D1B27D]">
-                          {msg.pendingConfirmation.details.slice(0, 4).map((detail, i) => (
-                            <li key={i} className="truncate">
-                              • {detail}
-                            </li>
-                          ))}
-                        </ul>
-                      )}
-                      {msg.pendingConfirmation.status === 'pending' ? (
-                        <div className="flex flex-wrap items-center gap-2 pt-1">
-                          <button
-                            type="button"
-                            onClick={() => onConfirmAction(msg.id, msg.pendingConfirmation!)}
-                            className="inline-flex items-center gap-1 rounded-md bg-[#1F4E43] px-2.5 py-1 text-[11px] font-medium text-[#FAF7F0] hover:bg-[#173D34] dark:bg-[#2A6859] dark:hover:bg-[#337B6A]"
-                          >
-                            <Check className="h-3 w-3" />
-                            Confirmar acción
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => onCancelAction(msg.id)}
-                            className="rounded-md border border-[#CFC5B4] bg-[#F8F3E8] px-2.5 py-1 text-[11px] font-medium text-[#4C443B] hover:bg-[#ECE4D5] dark:border-[#4A4035] dark:bg-[#241E18] dark:text-[#D5CCC0]"
-                          >
-                            Cancelar
-                          </button>
-                        </div>
-                      ) : (
-                        <p className="pt-0.5 text-[11px] font-semibold text-[#1F4E43] dark:text-[#6EC5AD]">
-                          {msg.pendingConfirmation.status === 'confirmed'
-                            ? '✓ Acción confirmada y aplicada.'
-                            : 'Acción cancelada.'}
+              {/* Mandatory 1-click confirmation card for series cleanup, workbench cleanup, discard_duplicates & prepare_nas_export */}
+              {msg.pendingConfirmation &&
+                (msg.pendingConfirmation.payload.cleanupPlan ? (
+                  <SeriesCleanupConfirmationCard
+                    messageId={msg.id}
+                    confirmation={msg.pendingConfirmation}
+                    plan={msg.pendingConfirmation.payload.cleanupPlan}
+                    duplicateQuarantineConfig={duplicateQuarantineConfig}
+                    isThinking={isThinking}
+                    onConfirmSeriesCleanup={onConfirmSeriesCleanup}
+                    onConfirmAction={onConfirmAction}
+                    onCancelAction={onCancelAction}
+                    onPickDuplicateBaseDir={onPickDuplicateBaseDir}
+                    onOpenLocalFolder={onOpenLocalFolder}
+                  />
+                ) : msg.pendingConfirmation.payload.workbenchCleanupPlan ? (
+                  <WorkbenchCleanupConfirmationCard
+                    messageId={msg.id}
+                    confirmation={msg.pendingConfirmation}
+                    plan={msg.pendingConfirmation.payload.workbenchCleanupPlan}
+                    isThinking={isThinking}
+                    onConfirmAction={onConfirmAction}
+                    onCancelAction={onCancelAction}
+                  />
+                ) : (
+                  <div
+                    className="w-full rounded-lg border border-[#C98A3A] bg-[#FDF6E7] p-3 text-xs dark:border-[#7B5220] dark:bg-[#2C2012]"
+                    data-testid="assistant-confirmation-card"
+                  >
+                    <div className="flex items-start gap-2">
+                      <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-[#9A5B13] dark:text-[#F0C178]" />
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <p className="text-[14.5px] font-semibold text-[#5E3409] dark:text-[#F5CF92]">
+                          {msg.pendingConfirmation.title}
                         </p>
-                      )}
+                        <p className="text-[13px] leading-snug text-[#7C4C17] dark:text-[#DEC08D]">
+                          {msg.pendingConfirmation.summary}
+                        </p>
+                        {msg.pendingConfirmation.details.length > 0 && (
+                          <ul className="space-y-0.5 text-[12px] text-[#6B4214] dark:text-[#D1B27D]">
+                            {msg.pendingConfirmation.details.slice(0, 4).map((detail, i) => (
+                              <li key={i} className="truncate">
+                                • {detail}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                        {msg.pendingConfirmation.status === 'pending' ? (
+                          <div className="flex flex-wrap items-center gap-2 pt-1">
+                            <button
+                              type="button"
+                              onClick={() => onConfirmAction(msg.id, msg.pendingConfirmation!)}
+                              className="inline-flex items-center gap-1 rounded-md bg-[#1F4E43] px-2.5 py-1 text-[12px] font-semibold text-[#FAF7F0] hover:bg-[#173D34] dark:bg-[#2A6859] dark:hover:bg-[#337B6A]"
+                            >
+                              <Check className="h-3 w-3" />
+                              Confirmar acción
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onCancelAction(msg.id)}
+                              className="rounded-md border border-[#CFC5B4] bg-[#F8F3E8] px-2.5 py-1 text-[12px] font-semibold text-[#4C443B] hover:bg-[#ECE4D5] dark:border-[#4A4035] dark:bg-[#241E18] dark:text-[#D5CCC0]"
+                            >
+                              Cancelar
+                            </button>
+                          </div>
+                        ) : (
+                          <p className="pt-0.5 text-[12.5px] font-semibold text-[#1F4E43] dark:text-[#6EC5AD]">
+                            {msg.pendingConfirmation.status === 'confirmed'
+                              ? '✓ Acción confirmada y aplicada.'
+                              : 'Acción cancelada.'}
+                          </p>
+                        )}
+                      </div>
                     </div>
                   </div>
-                </div>
-              )}
+                ))}
               {/* Prompt 6: Structured numbered catalog & missing-books list with En tu biblioteca vs Faltante badges */}
               {msg.catalogResults && msg.catalogResults.length > 0 && (
                 <div

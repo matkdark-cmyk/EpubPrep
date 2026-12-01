@@ -1,5 +1,10 @@
 import type { ProviderBookMatch } from '../../src/types/epub.ts';
-import type { FetchLike, ProviderQueryInput, ProviderSearchResponse } from './appleBooks.ts';
+import {
+  isVerifiedAuthorAndTitleMatch,
+  type FetchLike,
+  type ProviderQueryInput,
+  type ProviderSearchResponse,
+} from './appleBooks.ts';
 
 interface OpenLibraryDoc {
   title?: string;
@@ -67,17 +72,48 @@ function scoreDoc(query: ProviderQueryInput, doc: OpenLibraryDoc): number {
   return score;
 }
 
+function mapAndFilterDocs(docs: OpenLibraryDoc[], query: ProviderQueryInput): ProviderBookMatch[] {
+  return docs
+    .filter((doc) => Boolean(doc.title))
+    .map((doc) => ({
+      provider: 'openLibrary' as const,
+      title: (doc.title ?? '').trim(),
+      authors: Array.isArray(doc.author_name) ? doc.author_name.map((a) => a.trim()).filter(Boolean) : [],
+      description: '',
+      publisher: Array.isArray(doc.publisher) && doc.publisher[0] ? doc.publisher[0].trim() : '',
+      date: typeof doc.first_publish_year === 'number' ? String(doc.first_publish_year) : '',
+      firstPublishYear: typeof doc.first_publish_year === 'number' ? doc.first_publish_year : null,
+      isbn: pickIsbn(doc.isbn),
+      language: mapOpenLibraryLang(doc.language),
+      categories: Array.isArray(doc.subject) ? doc.subject.slice(0, 6) : [],
+      coverUrl:
+        typeof doc.cover_i === 'number' && doc.cover_i > 0
+          ? `https://covers.openlibrary.org/b/id/${doc.cover_i}-L.jpg`
+          : null,
+      coverWidth: null,
+      coverHeight: null,
+      score: scoreDoc(query, doc),
+    }))
+    .filter((match) =>
+      query.title.trim() && query.author.trim()
+        ? isVerifiedAuthorAndTitleMatch(query, match)
+        : true
+    )
+    .sort((a, b) => b.score - a.score);
+}
+
 export async function searchOpenLibrary(
   query: ProviderQueryInput,
   options?: { timeoutMs?: number; fetchFn?: FetchLike }
 ): Promise<ProviderSearchResponse> {
   const cleanIsbn = (query.isbn ?? '').replace(/[-\s]/g, '');
+  const hasValidIsbn = /^(97[89]\d{10}|\d{9}[\dXx])$/.test(cleanIsbn);
   const params = new URLSearchParams({
     limit: '6',
     fields: 'title,author_name,publisher,first_publish_year,isbn,language,subject,cover_i',
   });
 
-  if (/^(97[89]\d{10}|\d{9}[\dXx])$/.test(cleanIsbn)) {
+  if (hasValidIsbn) {
     params.set('isbn', cleanIsbn);
   } else {
     if (query.title.trim()) params.set('title', query.title.trim());
@@ -96,8 +132,8 @@ export async function searchOpenLibrary(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
-  try {
-    const url = `https://openlibrary.org/search.json?${params.toString()}`;
+  const runSearch = async (searchParams: URLSearchParams): Promise<{ status: number; docs: OpenLibraryDoc[] }> => {
+    const url = `https://openlibrary.org/search.json?${searchParams.toString()}`;
     const response = await fetchFn(url, {
       method: 'GET',
       signal: controller.signal,
@@ -106,46 +142,47 @@ export async function searchOpenLibrary(
         'User-Agent': 'EpubPrep/0.2 (+desktop)',
       },
     });
+    if (!response.ok) {
+      return { status: response.status, docs: [] };
+    }
+    const payload = (await response.json()) as OpenLibraryPayload;
+    return {
+      status: response.status,
+      docs: Array.isArray(payload.docs) ? payload.docs : [],
+    };
+  };
 
-    if (response.status === 429) {
+  try {
+    const firstRes = await runSearch(params);
+
+    if (firstRes.status === 429) {
       return {
         status: { provider: 'openLibrary', ok: false, count: 0, error: 'Límite de peticiones en Open Library (429)' },
         matches: [],
       };
     }
 
-    if (!response.ok) {
+    if (firstRes.status < 200 || firstRes.status >= 300) {
       return {
-        status: { provider: 'openLibrary', ok: false, count: 0, error: `HTTP ${response.status}` },
+        status: { provider: 'openLibrary', ok: false, count: 0, error: `HTTP ${firstRes.status}` },
         matches: [],
       };
     }
 
-    const payload = (await response.json()) as OpenLibraryPayload;
-    const docs = Array.isArray(payload.docs) ? payload.docs : [];
+    let matches = mapAndFilterDocs(firstRes.docs, query);
 
-    const matches: ProviderBookMatch[] = docs
-      .filter((doc) => Boolean(doc.title))
-      .map((doc) => ({
-        provider: 'openLibrary' as const,
-        title: (doc.title ?? '').trim(),
-        authors: Array.isArray(doc.author_name) ? doc.author_name.map((a) => a.trim()).filter(Boolean) : [],
-        description: '',
-        publisher: Array.isArray(doc.publisher) && doc.publisher[0] ? doc.publisher[0].trim() : '',
-        date: typeof doc.first_publish_year === 'number' ? String(doc.first_publish_year) : '',
-        firstPublishYear: typeof doc.first_publish_year === 'number' ? doc.first_publish_year : null,
-        isbn: pickIsbn(doc.isbn),
-        language: mapOpenLibraryLang(doc.language),
-        categories: Array.isArray(doc.subject) ? doc.subject.slice(0, 6) : [],
-        coverUrl:
-          typeof doc.cover_i === 'number' && doc.cover_i > 0
-            ? `https://covers.openlibrary.org/b/id/${doc.cover_i}-L.jpg`
-            : null,
-        coverWidth: null,
-        coverHeight: null,
-        score: scoreDoc(query, doc),
-      }))
-      .sort((a, b) => b.score - a.score);
+    if (matches.length === 0 && hasValidIsbn && query.title.trim()) {
+      const fallbackParams = new URLSearchParams({
+        limit: '6',
+        fields: 'title,author_name,publisher,first_publish_year,isbn,language,subject,cover_i',
+        title: query.title.trim(),
+      });
+      if (query.author.trim()) fallbackParams.set('author', query.author.trim());
+      const fallbackRes = await runSearch(fallbackParams);
+      if (fallbackRes.status >= 200 && fallbackRes.status < 300) {
+        matches = mapAndFilterDocs(fallbackRes.docs, query);
+      }
+    }
 
     return {
       status: { provider: 'openLibrary', ok: true, count: matches.length },

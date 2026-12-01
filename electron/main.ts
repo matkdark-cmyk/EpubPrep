@@ -5,13 +5,22 @@ import { app, BrowserWindow, dialog, ipcMain, safeStorage, session, shell } from
 import sharp from 'sharp';
 import { AiChatService } from './ai/chatService.ts';
 import {
+  DuplicateQuarantineStore,
+  isValidDuplicateDestinationMode,
+} from './ai/duplicatesStore.ts';
+import {
   isValidLocalLibraryPermission,
   LocalLibraryAccessStore,
 } from './ai/localLibraryStore.ts';
 import { isValidMascotState, MascotAssetStore } from './ai/mascotStore.ts';
 import { testAiProviderConnection } from './ai/providerAdapter.ts';
 import { AiSecretStore } from './ai/secretStore.ts';
+import { executeSeriesCleanupOnDisk } from './ai/seriesCleanupEngine.ts';
 import { validateSafeHttpsUrl } from './ai/urlSafety.ts';
+import {
+  clearCompletedFromWorkbench,
+  PersistentCollectionStore,
+} from './ai/workbenchCollectionStore.ts';
 import { createUserDataDatabase, type EpubPrepDatabase } from './db/sqlite.ts';
 import { scanEpubPaths } from './epub/reader.ts';
 import {
@@ -37,6 +46,7 @@ import {
 } from './updater/sessionStore.ts';
 import { testDirectoryAccessPath } from './utils/fsCheck.ts';
 import { DownloadsWatcher } from './watcher/downloadsWatcher.ts';
+import { markDraftExportedToNas } from '../src/lib/reviewHelpers.ts';
 import type {
   AiChatRequest,
   AiChatResponse,
@@ -53,9 +63,13 @@ import type {
   BookDraft,
   BookNormalizationProposal,
   CanonicalAlias,
+  ClearCompletedWorkbenchRequest,
+  ClearCompletedWorkbenchResult,
   CollectionModification,
   CollectionRecord,
   DirectoryAccessResult,
+  DuplicateDestinationMode,
+  DuplicateQuarantineConfig,
   EpubBook,
   ExportBatchSummary,
   ExportBookRequest,
@@ -69,6 +83,8 @@ import type {
   ScanResult,
   SearchSourceConfig,
   SelectedCoverDraft,
+  SeriesCleanupExecuteRequest,
+  SeriesCleanupExecuteResult,
   SeriesCompletenessRequest,
   SeriesCompletenessResult,
   WorkspaceSessionSnapshot,
@@ -83,6 +99,10 @@ let aiSecretStore: AiSecretStore | null = null;
 let aiChatService: AiChatService | null = null;
 let mascotAssetStore: MascotAssetStore | null = null;
 let localLibraryStore: LocalLibraryAccessStore | null = null;
+let duplicateQuarantineStore: DuplicateQuarantineStore | null = null;
+let persistentCollectionStore: PersistentCollectionStore | null = null;
+const quarantinedBookIds = new Set<string>();
+const quarantinedFilePaths = new Set<string>();
 let updater: AutoUpdaterController | null = null;
 let downloadsWatcher: DownloadsWatcher | null = null;
 let isHandlingFatalError = false;
@@ -184,15 +204,44 @@ function getLocalLibraryStore(): LocalLibraryAccessStore {
   return localLibraryStore;
 }
 
+function getPersistentCollectionStore(): PersistentCollectionStore {
+  if (!persistentCollectionStore) {
+    persistentCollectionStore = new PersistentCollectionStore({
+      userDataDir: app.getPath('userData'),
+    });
+  }
+  return persistentCollectionStore;
+}
+
 function getAiChatService(): AiChatService {
   if (!aiChatService) {
     aiChatService = new AiChatService({
       secretStore: getAiSecretStore(),
       getSearchSources: () => getDb().listSearchSources(),
       localLibraryStore: getLocalLibraryStore(),
+      duplicateQuarantineStore: getDuplicateQuarantineStore(),
+      collectionStore: getPersistentCollectionStore(),
+      executeCleanupOnDisk: (req) =>
+        executeSeriesCleanupOnDisk(req, {
+          trashItemFn: (targetPath) => shell.trashItem(targetPath),
+          defaultBaseDir: getDuplicateQuarantineStore().getConfig().baseDir,
+        }),
+      onDiscardedRecorded: (bookIds, filePaths) => {
+        for (const id of bookIds) quarantinedBookIds.add(id);
+        for (const p of filePaths) quarantinedFilePaths.add(p);
+      },
     });
   }
   return aiChatService;
+}
+
+function getDuplicateQuarantineStore(): DuplicateQuarantineStore {
+  if (!duplicateQuarantineStore) {
+    duplicateQuarantineStore = new DuplicateQuarantineStore({
+      userDataDir: app.getPath('userData'),
+    });
+  }
+  return duplicateQuarantineStore;
 }
 
 function getMascotStore(): MascotAssetStore {
@@ -608,8 +657,12 @@ function registerIpcHandlers(): void {
 
       const exportRequests = items as ExportBookRequest[];
       const currentSettings = getDb().getSettings();
+      const quarantineConfig = getDuplicateQuarantineStore().getConfig();
       const summary = await exportApprovedBatch(exportRequests, {
         settings: currentSettings,
+        duplicatesBaseDir: quarantineConfig.baseDir,
+        excludedBookIds: quarantinedBookIds,
+        excludedFilePaths: quarantinedFilePaths,
         onProgress: (progress) => {
           if (!event.sender.isDestroyed()) {
             event.sender.send('epub:export-progress', progress);
@@ -618,12 +671,23 @@ function registerIpcHandlers(): void {
       });
 
       // Record every successfully exported book into persistent SQLite "Mi colección" history
+      // and into the userData collection registry (for Nova's scan_local_library & workbench cleanup)
       const requestByBookId = new Map(exportRequests.map((req) => [req.book.id, req]));
       const sentTimestamp = new Date().toISOString();
       for (const result of summary.results) {
         if (!result.ok) continue;
         const req = requestByBookId.get(result.bookId);
         if (!req) continue;
+        try {
+          getPersistentCollectionStore().upsertCompletedBooks([
+            {
+              book: req.book,
+              draft: markDraftExportedToNas(req.draft, sentTimestamp),
+            },
+          ]);
+        } catch (error) {
+          appendErrorLog('collection:registry', error);
+        }
         try {
           const coverDataUrl = await createCollectionCoverThumbnail(req.book, req.draft);
           const modifications = buildCollectionModifications(
@@ -873,12 +937,14 @@ function registerIpcHandlers(): void {
           message: typeof req?.message === 'string' ? req.message : '',
           sessionId: typeof req?.sessionId === 'string' ? req.sessionId : undefined,
           oneTimeLibraryApproval: req?.oneTimeLibraryApproval === true,
+          hasPendingWorkbenchCleanup: req?.hasPendingWorkbenchCleanup === true,
           books: Array.isArray(req?.books) ? req.books : [],
           draftsById: req?.draftsById && typeof req.draftsById === 'object' ? req.draftsById : {},
           proposalsById:
             req?.proposalsById && typeof req.proposalsById === 'object' ? req.proposalsById : {},
           libraryContext: Array.isArray(req?.libraryContext) ? req.libraryContext : [],
           defaultDestinationPath: req?.defaultDestinationPath || settings.nasIngestPath,
+          discardedBookIds: Array.isArray(req?.discardedBookIds) ? req.discardedBookIds : [],
         },
         {
           onToolProgress: (message) => {
@@ -1038,6 +1104,156 @@ function registerIpcHandlers(): void {
           error: error instanceof Error ? error.message : 'No se pudo abrir el enlace externo.',
         };
       }
+    }
+  );
+
+  // Prompt 7: Local-only duplicate quarantine settings, confirmed cleanup execution & folder opener
+  ipcMain.handle('duplicates:get-config', (): DuplicateQuarantineConfig => {
+    return getDuplicateQuarantineStore().getConfig();
+  });
+
+  ipcMain.handle(
+    'duplicates:save-config',
+    (_event, partial: unknown): DuplicateQuarantineConfig => {
+      const obj =
+        partial && typeof partial === 'object' ? (partial as Record<string, unknown>) : {};
+      const mode: DuplicateDestinationMode | undefined = isValidDuplicateDestinationMode(obj.mode)
+        ? obj.mode
+        : undefined;
+      const baseDir = typeof obj.baseDir === 'string' ? obj.baseDir : undefined;
+      return getDuplicateQuarantineStore().saveConfig({ mode, baseDir });
+    }
+  );
+
+  ipcMain.handle(
+    'duplicates:pick-base-dir',
+    async (): Promise<DuplicateQuarantineConfig | null> => {
+      const win = BrowserWindow.getFocusedWindow() ?? mainWindow;
+      const dialogOptions: Electron.OpenDialogOptions = {
+        title: 'Seleccionar carpeta base local para duplicados apartados',
+        properties: ['openDirectory', 'createDirectory'],
+      };
+      const result = win
+        ? await dialog.showOpenDialog(win, dialogOptions)
+        : await dialog.showOpenDialog(dialogOptions);
+      if (result.canceled || result.filePaths.length === 0) {
+        return null;
+      }
+      return getDuplicateQuarantineStore().saveConfig({ baseDir: result.filePaths[0] });
+    }
+  );
+
+  ipcMain.handle(
+    'duplicates:execute-cleanup',
+    async (_event, payload: unknown): Promise<SeriesCleanupExecuteResult> => {
+      const req = payload as SeriesCleanupExecuteRequest;
+      if (!req || typeof req !== 'object') {
+        return {
+          ok: false,
+          planId: '',
+          seriesName: '',
+          destinationMode: 'folder',
+          orderedCount: 0,
+          discardedCount: 0,
+          discardedBookIds: [],
+          discardedFilePaths: [],
+          movedFiles: [],
+          failedFiles: [],
+          summary: 'Solicitud de limpieza inválida.',
+          error: 'INVALID_REQUEST',
+        };
+      }
+
+      const storeCfg = getDuplicateQuarantineStore().getConfig();
+      const execResult = await executeSeriesCleanupOnDisk(
+        {
+          planId: typeof req.planId === 'string' ? req.planId : `cleanup_${Date.now()}`,
+          confirmedByUser: req.confirmedByUser === true,
+          seriesName: typeof req.seriesName === 'string' ? req.seriesName : 'Saga',
+          destinationMode: req.destinationMode === 'trash' ? 'trash' : 'folder',
+          baseDir: typeof req.baseDir === 'string' && req.baseDir.trim() ? req.baseDir : storeCfg.baseDir,
+          discardBooks: Array.isArray(req.discardBooks) ? req.discardBooks : [],
+          keepBookIds: Array.isArray(req.keepBookIds) ? req.keepBookIds : [],
+        },
+        {
+          trashItemFn: (targetPath) => shell.trashItem(targetPath),
+          defaultBaseDir: storeCfg.baseDir,
+        }
+      );
+
+      if (execResult.discardedBookIds.length > 0 || execResult.discardedFilePaths.length > 0) {
+        for (const id of execResult.discardedBookIds) quarantinedBookIds.add(id);
+        for (const p of execResult.discardedFilePaths) quarantinedFilePaths.add(p);
+        getAiChatService().recordExternalDiscard(
+          execResult.discardedBookIds,
+          execResult.discardedFilePaths
+        );
+      }
+      if (execResult.ok) {
+        getAiChatService().clearPendingCleanupPlan();
+      }
+      return execResult;
+    }
+  );
+
+  ipcMain.handle(
+    'duplicates:open-folder',
+    async (_event, folderPath: unknown): Promise<{ ok: boolean; error?: string }> => {
+      if (typeof folderPath !== 'string' || !folderPath.trim()) {
+        return { ok: false, error: 'Ruta de carpeta inválida.' };
+      }
+      const resolved = path.resolve(folderPath.trim());
+      if (!fsSync.existsSync(resolved)) {
+        return { ok: false, error: 'La carpeta de duplicados no existe todavía en disco.' };
+      }
+      try {
+        const errText = await shell.openPath(resolved);
+        if (errText) {
+          return { ok: false, error: errText };
+        }
+        return { ok: true };
+      } catch (error) {
+        appendErrorLog('duplicates:open-folder', error);
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : 'No se pudo abrir la carpeta.',
+        };
+      }
+    }
+  );
+
+  // Prompt 8B: Workbench cleanup (clear completed & exported books while persisting to userData collection)
+  ipcMain.handle(
+    'workbench:clear-completed',
+    (_event, payload: unknown): ClearCompletedWorkbenchResult => {
+      const req = payload as ClearCompletedWorkbenchRequest;
+      if (!req || typeof req !== 'object') {
+        return {
+          ok: false,
+          planId: 'invalid',
+          clearedCount: 0,
+          remainingCount: 0,
+          clearedBookIds: [],
+          remainingBookIds: [],
+          savedCollectionEntries: [],
+          summary: 'Solicitud inválida para despejar la mesa de trabajo.',
+          error: 'INVALID_REQUEST',
+        };
+      }
+
+      const result = clearCompletedFromWorkbench({
+        confirmed: req.confirmed === true,
+        planId: typeof req.planId === 'string' ? req.planId : undefined,
+        seriesName: typeof req.seriesName === 'string' ? req.seriesName : undefined,
+        books: Array.isArray(req.books) ? req.books : [],
+        draftsById: req.draftsById && typeof req.draftsById === 'object' ? req.draftsById : {},
+        collectionStore: getPersistentCollectionStore(),
+      });
+
+      if (result.ok) {
+        getAiChatService().recordCompletedWorkbenchClear(result.clearedBookIds);
+      }
+      return result;
     }
   );
 }

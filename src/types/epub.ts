@@ -211,6 +211,12 @@ export interface BookDraft {
   language: string;
   selectedCover: SelectedCoverDraft | null;
   approved: boolean;
+  /** Prompt 8: Explicit edit status in the workbench */
+  isEdited?: boolean;
+  /** Prompt 8: True ONLY when actual NAS export completed with 0 errors */
+  exportedToNas?: boolean;
+  /** Prompt 8: ISO timestamp when real NAS export completed */
+  exportedAt?: string;
 }
 
 export interface DirectoryAccessResult {
@@ -503,9 +509,173 @@ export type AiToolName =
   | 'update_books_metadata'
   | 'select_best_covers'
   | 'discard_duplicates'
+  | 'analyze_series_cleanup'
+  | 'execute_series_cleanup'
   | 'prepare_nas_export'
+  | 'preview_workbench_cleanup'
+  | 'clear_completed_from_workbench'
   | 'search_catalog_sources'
   | 'scan_local_library';
+
+export interface PersistentCollectionEntry {
+  key: string;
+  bookId: string;
+  title: string;
+  author: string;
+  series: string | null;
+  seriesIndex: string | null;
+  isbn: string;
+  publisher: string;
+  date: string;
+  language: string;
+  description: string;
+  sourceFileName: string;
+  edited: boolean;
+  inNas: boolean;
+  exportedAt: string;
+  updatedAt: string;
+}
+
+export interface WorkbenchCleanupItem {
+  bookId: string;
+  fileName: string;
+  title: string;
+  author: string;
+  series: string | null;
+  seriesIndex: string | null;
+  isEdited: boolean;
+  exportedToNas: boolean;
+  exportedAt?: string;
+  statusReason: string;
+}
+
+export interface WorkbenchCleanupPlan {
+  planId: string;
+  seriesFilter?: string;
+  completedToClear: WorkbenchCleanupItem[];
+  remainingOnWorkbench: WorkbenchCleanupItem[];
+  confirmationQuestion: string;
+  createdAt: string;
+}
+
+export interface ClearCompletedWorkbenchResult {
+  ok: boolean;
+  planId: string;
+  clearedCount: number;
+  remainingCount: number;
+  clearedBookIds: string[];
+  remainingBookIds: string[];
+  savedCollectionEntries: PersistentCollectionEntry[];
+  summary: string;
+  error?: string;
+}
+
+export type DuplicateDestinationMode = 'folder' | 'trash';
+
+export interface DuplicateQuarantineConfig {
+  mode: DuplicateDestinationMode;
+  baseDir: string;
+  updatedAt: string;
+}
+
+export interface SeriesCleanupKeepItem {
+  bookId: string;
+  fileName: string;
+  filePath: string;
+  originalTitle: string;
+  cleanTitle: string;
+  author: string;
+  series: string;
+  seriesIndex: string;
+  canonicalKey: string;
+  groupKey: string | null;
+  coverSummary: string;
+  fileSizeKb: number;
+  qualityScore: number;
+  selectedCover?: SelectedCoverDraft | null;
+  keepReason?: string;
+}
+
+export interface SeriesCleanupDiscardItem {
+  bookId: string;
+  fileName: string;
+  filePath: string;
+  title: string;
+  author: string;
+  series: string | null;
+  seriesIndex: string | null;
+  canonicalKey: string;
+  groupKey: string | null;
+  duplicateOfBookId: string | null;
+  duplicateOfTitle: string | null;
+  reason: string;
+  isDamaged: boolean;
+  coverSummary: string;
+  fileSizeKb: number;
+  qualityScore: number;
+}
+
+export interface SeriesCleanupPlan {
+  planId: string;
+  seriesName: string;
+  sagaFolderName: string;
+  orderMode: 'publication' | 'chronological';
+  keepItems: SeriesCleanupKeepItem[];
+  discardItems: SeriesCleanupDiscardItem[];
+  splitVolumeWarnings: string[];
+  orderedBookIds: string[];
+  updatedDraftsById: Record<string, BookDraft>;
+  suggestedDestinationMode: DuplicateDestinationMode;
+  suggestedBaseDir: string;
+  confirmationQuestion: string;
+  createdAt: string;
+}
+
+export interface SeriesCleanupExecuteRequest {
+  planId: string;
+  confirmedByUser: boolean;
+  seriesName: string;
+  destinationMode: DuplicateDestinationMode;
+  baseDir?: string;
+  discardBooks: Array<{
+    bookId: string;
+    filePath: string;
+    fileName: string;
+  }>;
+  keepBookIds: string[];
+}
+
+export interface SeriesCleanupMovedFile {
+  bookId: string;
+  fileName: string;
+  sourcePath: string;
+  destinationPath?: string;
+  action: 'moved_to_folder' | 'sent_to_trash';
+  usedCrossDeviceFallback?: boolean;
+}
+
+export interface SeriesCleanupFailedFile {
+  bookId: string;
+  fileName: string;
+  sourcePath: string;
+  error: string;
+}
+
+export interface SeriesCleanupExecuteResult {
+  ok: boolean;
+  planId: string;
+  seriesName: string;
+  destinationMode: DuplicateDestinationMode;
+  targetFolderPath?: string;
+  orderedCount: number;
+  discardedCount: number;
+  discardedBookIds: string[];
+  discardedFilePaths: string[];
+  movedFiles: SeriesCleanupMovedFile[];
+  failedFiles: SeriesCleanupFailedFile[];
+  summary: string;
+  error?: string;
+}
 
 export type LocalLibraryPermission = 'unset' | 'ask_every_time' | 'granted_always' | 'denied';
 export type LocalLibraryPathKind = 'directory' | 'sqlite' | null;
@@ -544,8 +714,11 @@ export interface LocalLibraryMatchItem {
   author?: string;
   series?: string | null;
   seriesIndex?: string | null;
-  sourceKind: 'epub' | 'folder' | 'sqlite';
+  sourceKind: 'epub' | 'folder' | 'sqlite' | 'collection_registry';
   label: string;
+  edited?: boolean;
+  inNas?: boolean;
+  exportedAt?: string;
 }
 
 export interface ScanLocalLibraryResult {
@@ -594,12 +767,19 @@ export interface LibraryBookSummaryItem {
   bestCandidateCoverHeight: number | null;
   coverCandidatesCount: number;
   approved: boolean;
+  isEdited?: boolean;
+  exportedToNas?: boolean;
+  exportedAt?: string;
   duplicateGroupKey: string | null;
 }
 
 export interface AiPendingConfirmation {
   id: string;
-  toolName: 'discard_duplicates' | 'prepare_nas_export';
+  toolName:
+    | 'discard_duplicates'
+    | 'analyze_series_cleanup'
+    | 'prepare_nas_export'
+    | 'preview_workbench_cleanup';
   title: string;
   summary: string;
   details: string[];
@@ -609,7 +789,11 @@ export interface AiPendingConfirmation {
     keptBookIds?: string[];
     destinationPath?: string;
     strategy?: 'keep_best_quality';
+    cleanupPlan?: SeriesCleanupPlan;
+    workbenchCleanupPlan?: WorkbenchCleanupPlan;
   };
+  executionResult?: SeriesCleanupExecuteResult;
+  workbenchExecutionResult?: ClearCompletedWorkbenchResult;
   status: 'pending' | 'confirmed' | 'cancelled';
 }
 
@@ -628,6 +812,10 @@ export interface AiAppliedToolAction {
   updatedDraftsById?: Record<string, BookDraft>;
   metadataUpdates?: AiMetadataUpdateItem[];
   coverSelections?: Array<{ bookId: string; cover: SelectedCoverDraft }>;
+  discardedBookIds?: string[];
+  clearedCompletedBookIds?: string[];
+  cleanupResult?: SeriesCleanupExecuteResult;
+  workbenchCleanupResult?: ClearCompletedWorkbenchResult;
 }
 
 export interface AiChatMessage {
@@ -644,15 +832,25 @@ export interface AiChatMessage {
   isError?: boolean;
 }
 
+export interface ClearCompletedWorkbenchRequest {
+  confirmed: boolean;
+  planId?: string;
+  seriesName?: string;
+  books: EpubBook[];
+  draftsById: Record<string, BookDraft>;
+}
+
 export interface AiChatRequest {
   message: string;
   sessionId?: string;
   oneTimeLibraryApproval?: boolean;
+  hasPendingWorkbenchCleanup?: boolean;
   books: EpubBook[];
   draftsById: Record<string, BookDraft>;
   proposalsById: Record<string, BookNormalizationProposal>;
   libraryContext: LibraryBookSummaryItem[];
   defaultDestinationPath?: string;
+  discardedBookIds?: string[];
 }
 
 export interface AiChatResponse {
@@ -772,6 +970,19 @@ export interface EpubPrepApi {
   revokeLocalLibraryAccess: () => Promise<LocalLibraryAccessConfig>;
   openExternalHttpsUrl: (url: string) => Promise<{ ok: boolean; error?: string }>;
   onAiToolProgress: (listener: (event: AiToolProgressEvent) => void) => () => void;
+  getDuplicateQuarantineConfig: () => Promise<DuplicateQuarantineConfig>;
+  saveDuplicateQuarantineConfig: (partial: {
+    mode?: DuplicateDestinationMode;
+    baseDir?: string;
+  }) => Promise<DuplicateQuarantineConfig>;
+  pickDuplicateBaseDir: () => Promise<DuplicateQuarantineConfig | null>;
+  executeSeriesCleanup: (
+    request: SeriesCleanupExecuteRequest
+  ) => Promise<SeriesCleanupExecuteResult>;
+  openLocalFolderPath: (folderPath: string) => Promise<{ ok: boolean; error?: string }>;
+  clearCompletedFromWorkbench: (
+    request: ClearCompletedWorkbenchRequest
+  ) => Promise<ClearCompletedWorkbenchResult>;
 }
 
 declare global {

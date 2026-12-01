@@ -16,6 +16,7 @@ import { searchGoogleBooks } from '../providers/googleBooks.ts';
 import { searchOpenLibrary } from '../providers/openLibrary.ts';
 import { parseIndexNumber } from '../providers/seriesCompleteness.ts';
 import { validateSafeHttpsUrl } from './urlSafety.ts';
+import type { PersistentCollectionStore } from './workbenchCollectionStore.ts';
 
 const DEFAULT_PROVIDER_TIMEOUT_MS = 6000;
 const DEFAULT_MAX_RESULTS = 15;
@@ -635,8 +636,38 @@ export interface ScanLocalLibraryOptions {
    * "Permitir solo esta vez" in the UI confirmation card. Never set from LLM tool arguments.
    */
   userValidatedOneTimeApproval?: boolean;
+  /**
+   * Optional persistent userData collection registry (`edited: true, inNas: true`).
+   * Lets Nova know which books were already edited in EpubPrep and exported to the NAS
+   * even after they were cleared from the active workbench session.
+   */
+  collectionStore?: PersistentCollectionStore;
   maxDepth?: number;
   maxEntries?: number;
+}
+
+function mergeLocalMatchesWithCollection(
+  diskMatches: LocalLibraryMatchItem[],
+  collectionMatches: LocalLibraryMatchItem[]
+): LocalLibraryMatchItem[] {
+  if (collectionMatches.length === 0) return diskMatches;
+  if (diskMatches.length === 0) return collectionMatches;
+
+  const merged: LocalLibraryMatchItem[] = [...collectionMatches];
+  for (const diskItem of diskMatches) {
+    const diskNum = parseIndexNumber(diskItem.seriesIndex ?? null);
+    const alreadyCovered = merged.some((colItem) => {
+      const colNum = parseIndexNumber(colItem.seriesIndex ?? null);
+      if (diskNum !== null && colNum !== null && Math.abs(diskNum - colNum) < 0.001) {
+        return true;
+      }
+      return tokenOverlapScore(colItem.title, diskItem.title) >= 0.8;
+    });
+    if (!alreadyCovered) {
+      merged.push(diskItem);
+    }
+  }
+  return merged.slice(0, 80);
 }
 
 function matchesLocalTarget(haystack: string, query: string, author?: string): boolean {
@@ -877,9 +908,26 @@ export function scanLocalLibrary(
   const author = params.author?.trim() || undefined;
   const { config } = options;
   const libraryPath = config.libraryPath.trim();
+  const collectionMatches = options.collectionStore
+    ? options.collectionStore.searchMatches(query, author)
+    : [];
 
   // Gate 1: No local directory/index configured in userData -> NEVER touch disk
   if (!libraryPath) {
+    if (collectionMatches.length > 0) {
+      return {
+        status: 'ok',
+        available: true,
+        permission: config.permission,
+        pathConfigured: false,
+        pathKind: null,
+        query,
+        author,
+        matches: collectionMatches,
+        totalScanned: collectionMatches.length,
+        note: 'Coincidencias obtenidas de tu colección local en userData (libros ya editados y exportados al NAS).',
+      };
+    }
     return {
       status: 'needs_directory',
       available: false,
@@ -906,7 +954,7 @@ export function scanLocalLibrary(
       pathKind: config.pathKind,
       query,
       author,
-      matches: [],
+      matches: collectionMatches,
       note: 'Se necesita tu autorización explícita de solo lectura antes de revisar tu biblioteca local.',
     };
   }
@@ -916,6 +964,20 @@ export function scanLocalLibrary(
   try {
     stat = fs.statSync(libraryPath);
   } catch {
+    if (collectionMatches.length > 0) {
+      return {
+        status: 'ok',
+        available: true,
+        permission: config.permission,
+        pathConfigured: true,
+        pathKind: config.pathKind,
+        query,
+        author,
+        matches: collectionMatches,
+        totalScanned: collectionMatches.length,
+        note: 'El NAS no está accesible en este momento, pero se encontraron libros ya editados y exportados en tu registro local de colección.',
+      };
+    }
     return {
       status: 'unavailable',
       available: false,
@@ -942,8 +1004,8 @@ export function scanLocalLibrary(
           pathKind: 'sqlite',
           query,
           author,
-          matches: scanned.matches,
-          totalScanned: scanned.totalScanned,
+          matches: mergeLocalMatchesWithCollection(scanned.matches, collectionMatches),
+          totalScanned: scanned.totalScanned + collectionMatches.length,
         };
       }
       return {
@@ -954,7 +1016,7 @@ export function scanLocalLibrary(
         pathKind: config.pathKind,
         query,
         author,
-        matches: [],
+        matches: collectionMatches,
         note: 'El archivo seleccionado no es una carpeta ni una base SQLite compatible (.db / .sqlite).',
       };
     }
@@ -975,8 +1037,8 @@ export function scanLocalLibrary(
         pathKind: 'directory',
         query,
         author,
-        matches: scanned.matches,
-        totalScanned: scanned.totalScanned,
+        matches: mergeLocalMatchesWithCollection(scanned.matches, collectionMatches),
+        totalScanned: scanned.totalScanned + collectionMatches.length,
       };
     }
   } catch {
@@ -988,7 +1050,7 @@ export function scanLocalLibrary(
       pathKind: config.pathKind,
       query,
       author,
-      matches: [],
+      matches: collectionMatches,
       note: 'No se pudo leer el directorio o índice configurado en modo solo lectura.',
     };
   }
@@ -1001,7 +1063,7 @@ export function scanLocalLibrary(
     pathKind: config.pathKind,
     query,
     author,
-    matches: [],
+    matches: collectionMatches,
     note: 'Ruta no accesible en este momento.',
   };
 }

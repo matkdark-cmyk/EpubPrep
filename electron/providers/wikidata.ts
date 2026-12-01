@@ -1,5 +1,10 @@
 import type { ProviderBookMatch } from '../../src/types/epub.ts';
-import type { FetchLike, ProviderQueryInput, ProviderSearchResponse } from './appleBooks.ts';
+import {
+  isVerifiedAuthorAndTitleMatch,
+  type FetchLike,
+  type ProviderQueryInput,
+  type ProviderSearchResponse,
+} from './appleBooks.ts';
 
 interface WikidataSearchItem {
   id: string;
@@ -363,8 +368,13 @@ export async function searchWikidata(
       if (seriesName && seriesIndex) score += 15;
       if (firstPublishYear !== null) score += 6;
 
-      // Require minimum confidence and at least one useful ordering metadata field
-      if (score >= 45 && (seriesName || seriesIndex || firstPublishYear !== null)) {
+      const verifiedMatch = isVerifiedAuthorAndTitleMatch(query, {
+        title: label,
+        authors: authorNames,
+      });
+
+      // Require minimum confidence, verified author+title match, and at least one useful ordering metadata field
+      if (verifiedMatch && score >= 45 && (seriesName || seriesIndex || firstPublishYear !== null)) {
         matches.push({
           provider: 'wikidata',
           title: label,

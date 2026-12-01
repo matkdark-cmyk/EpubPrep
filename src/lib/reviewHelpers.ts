@@ -44,6 +44,8 @@ export function createInitialDraft(book: EpubBook): BookDraft {
     language: book.language,
     selectedCover: null,
     approved: false,
+    isEdited: false,
+    exportedToNas: false,
   };
 }
 
@@ -73,6 +75,36 @@ export function countModifiedFields(book: EpubBook, draft: BookDraft): number {
   return count;
 }
 
+/**
+ * Determines whether a book has been edited/prepared in the workbench.
+ * Returns true if explicitly marked `isEdited: true` or if metadata/cover fields were modified.
+ */
+export function isBookEditedInWorkbench(book: EpubBook, draft: BookDraft | undefined): boolean {
+  if (!draft) return false;
+  if (draft.isEdited === true) {
+    return true;
+  }
+  if (countModifiedFields(book, draft) > 0) {
+    return true;
+  }
+  if (typeof draft.isEdited === 'boolean') {
+    return draft.isEdited;
+  }
+  return draft.approved === true;
+}
+
+/**
+ * Marks a draft as successfully edited and exported to the NAS only after real export succeeds.
+ */
+export function markDraftExportedToNas(draft: BookDraft, exportedAt = new Date().toISOString()): BookDraft {
+  return {
+    ...draft,
+    isEdited: true,
+    exportedToNas: true,
+    exportedAt,
+  };
+}
+
 export function getActiveSuggestionForField(
   draft: BookDraft,
   proposal: BookNormalizationProposal | undefined,
@@ -91,6 +123,7 @@ export function acceptProposalField(draft: BookDraft, suggestion: FieldSuggestio
   return {
     ...draft,
     [suggestion.field]: suggestion.proposedValue,
+    isEdited: true,
   };
 }
 
@@ -98,7 +131,7 @@ export function acceptAllProposalsForBook(
   draft: BookDraft,
   proposal: BookNormalizationProposal
 ): BookDraft {
-  let next = { ...draft };
+  let next: BookDraft = { ...draft, isEdited: true };
   for (const suggestion of proposal.suggestions) {
     next = {
       ...next,
@@ -113,9 +146,13 @@ export function revertFieldToOriginal(
   draft: BookDraft,
   field: ProposalFieldName
 ): BookDraft {
-  return {
+  const next: BookDraft = {
     ...draft,
     [field]: getOriginalFieldValue(book, field),
+  };
+  return {
+    ...next,
+    isEdited: countModifiedFields(book, next) > 0,
   };
 }
 
@@ -157,6 +194,7 @@ export function applyBulkAuthorAndSeries(
       ...current,
       ...(nextAuthor ? { author: nextAuthor } : {}),
       ...(nextSeries ? { series: nextSeries } : {}),
+      isEdited: true,
     };
   }
   return next;
@@ -207,6 +245,7 @@ export function assignSequentialSeriesIndices(
     nextDrafts[book.id] = {
       ...current,
       seriesIndex: String(startAt + idx),
+      isEdited: true,
     };
   });
 
@@ -236,6 +275,7 @@ export function applySelectedCover(
   return {
     ...draft,
     selectedCover: cover,
+    isEdited: cover !== null ? true : draft.isEdited,
   };
 }
 

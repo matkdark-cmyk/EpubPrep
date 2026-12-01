@@ -6,6 +6,9 @@ import JSZip from 'jszip';
 import sharp from 'sharp';
 import type { EpubBook, EpubCover, EpubReadError, ScanResult, SeriesStandard } from '../../src/types/epub.ts';
 
+// Prevent libvips/sharp from caching file handles on Windows
+sharp.cache(false);
+
 type XmlNode = Record<string, unknown>;
 
 const xmlParser = new XMLParser({
@@ -28,6 +31,7 @@ const xmlParser = new XMLParser({
       'language',
       'meta',
       'item',
+      'itemref',
       'reference',
     ].includes(tagName),
 });
@@ -69,6 +73,13 @@ function decodeHtmlEntities(input: string): string {
     .replace(/&gt;/gi, '>')
     .replace(/&quot;/gi, '"')
     .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&mdash;/gi, '—')
+    .replace(/&ndash;/gi, '–')
+    .replace(/&laquo;/gi, '«')
+    .replace(/&raquo;/gi, '»')
+    .replace(/&hellip;/gi, '…')
+    .replace(/&ldquo;|&rdquo;/gi, '"')
+    .replace(/&lsquo;|&rsquo;/gi, "'")
     .replace(/&#(\d+);/g, (_, dec) => {
       const code = Number.parseInt(dec, 10);
       return Number.isFinite(code) ? String.fromCodePoint(code) : '';
@@ -90,6 +101,305 @@ function cleanDescription(raw: string): string {
     .replace(/[ \t]+\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
+}
+
+const SPANISH_SYNOPSIS_STOPWORDS = new Set([
+  'el',
+  'la',
+  'los',
+  'las',
+  'del',
+  'una',
+  'uno',
+  'unos',
+  'unas',
+  'con',
+  'por',
+  'para',
+  'pero',
+  'como',
+  'mas',
+  'más',
+  'sobre',
+  'entre',
+  'hasta',
+  'desde',
+  'cuando',
+  'donde',
+  'quien',
+  'anos',
+  'años',
+  'vida',
+  'mundo',
+  'historia',
+  'despues',
+  'después',
+  'tambien',
+  'también',
+  'aunque',
+  'todo',
+  'todos',
+  'esta',
+  'este',
+  'habia',
+  'había',
+  'hacia',
+  'contra',
+  'durante',
+  'mismo',
+  'su',
+  'sus',
+  'se',
+  'al',
+  'es',
+  'son',
+  'fue',
+  'era',
+]);
+
+const ENGLISH_SYNOPSIS_STOPWORDS = new Set([
+  'the',
+  'and',
+  'for',
+  'that',
+  'with',
+  'from',
+  'this',
+  'his',
+  'her',
+  'their',
+  'have',
+  'has',
+  'had',
+  'not',
+  'but',
+  'what',
+  'all',
+  'were',
+  'when',
+  'there',
+  'been',
+  'into',
+  'who',
+  'will',
+  'more',
+  'about',
+  'which',
+  'after',
+  'world',
+  'story',
+  'life',
+  'years',
+  'young',
+  'between',
+  'through',
+  'against',
+  'during',
+  'before',
+  'without',
+  'around',
+  'within',
+  'while',
+  'where',
+  'would',
+  'could',
+]);
+
+export function detectSynopsisLanguage(text: string): 'es' | 'en' | 'unknown' {
+  const cleaned = (text ?? '').trim().toLowerCase();
+  if (!cleaned) return 'unknown';
+
+  const tokens = cleaned
+    .replace(/[^a-záéíóúüñ\s]/gi, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 2);
+
+  let esScore = 0;
+  let enScore = 0;
+
+  for (const token of tokens) {
+    if (SPANISH_SYNOPSIS_STOPWORDS.has(token)) esScore += 1;
+    if (ENGLISH_SYNOPSIS_STOPWORDS.has(token)) enScore += 1;
+  }
+
+  if (/[áéíóúñ¿¡]/i.test(cleaned)) {
+    esScore += 2;
+  }
+
+  if (enScore >= 2 && enScore > esScore) return 'en';
+  if (esScore >= 2 && esScore >= enScore) return 'es';
+  return 'unknown';
+}
+
+export function isSynopsisContaminated(text: string): boolean {
+  const trimmed = (text ?? '').trim();
+  if (!trimmed) return false;
+
+  if (
+    /\b(?:epublibre|lectulandia|bajui|espamobi|exvagos|papyrefb2|z-library|zlibrary|anna'?s\s*archive|converted\s+by\s+calibre|calibre-ebook\.com|ebook\s+generado\s+con|sin\s+sinopsis\s+disponible|no\s+description\s+available|description\s+not\s+available|lorem\s+ipsum)\b/i.test(
+      trimmed
+    )
+  ) {
+    return true;
+  }
+
+  if (/(?:@page\s*\{|font-family\s*:|margin-bottom\s*:|text-indent\s*:|xmlns:\w+\s*=)/i.test(trimmed)) {
+    return true;
+  }
+
+  if (/^(?:sinopsis|synopsis|resumen|pendiente|n\/a|none|unknown|null|undefined)[.:\s]*$/i.test(trimmed)) {
+    return true;
+  }
+
+  return false;
+}
+
+export function isSpanishLanguageTag(lang: string | undefined | null, fallbackTitle?: string): boolean {
+  const norm = (lang ?? '').trim().toLowerCase();
+  if (norm === 'es' || norm.startsWith('es-') || norm.startsWith('es_') || norm === 'spa') {
+    return true;
+  }
+  if (!norm && fallbackTitle && detectSynopsisLanguage(fallbackTitle) === 'es') {
+    return true;
+  }
+  return false;
+}
+
+export function shouldRescueInternalSynopsis(
+  description: string,
+  bookLanguage: string,
+  bookTitle?: string
+): {
+  shouldRescue: boolean;
+  reason?: 'empty' | 'english_in_spanish_book' | 'contaminated';
+} {
+  const trimmed = (description ?? '').trim();
+  if (!trimmed) {
+    return { shouldRescue: true, reason: 'empty' };
+  }
+  if (isSynopsisContaminated(trimmed)) {
+    return { shouldRescue: true, reason: 'contaminated' };
+  }
+  if (isSpanishLanguageTag(bookLanguage, bookTitle) && detectSynopsisLanguage(trimmed) === 'en') {
+    return { shouldRescue: true, reason: 'english_in_spanish_book' };
+  }
+  return { shouldRescue: false };
+}
+
+export function extractCleanSynopsisFromXhtml(
+  xhtml: string,
+  options?: { bookTitle?: string; bookAuthor?: string }
+): string {
+  if (!xhtml || !xhtml.trim()) return '';
+
+  // Remove XML/HTML comments, <head>, <style>, <script>, <svg>, and headings (<h1>..<h6>)
+  let body = xhtml
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<head\b[^>]*>[\s\S]*?<\/head>/gi, ' ')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<svg\b[^>]*>[\s\S]*?<\/svg>/gi, ' ')
+    .replace(/<h[1-6]\b[^>]*>[\s\S]*?<\/h[1-6]>/gi, '\n\n');
+
+  // Turn block boundaries into paragraph breaks
+  body = body
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(?:p|div|li|blockquote|section|article|tr)>/gi, '\n\n')
+    .replace(/<[^>]+>/g, ' ');
+
+  const decoded = decodeHtmlEntities(body).replace(/\r\n/g, '\n');
+  const normTitle = (options?.bookTitle ?? '').trim().toLowerCase();
+  const normAuthor = (options?.bookAuthor ?? '').trim().toLowerCase();
+
+  const rawParagraphs = decoded
+    .split(/\n+/)
+    .map((line) => line.replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+
+  const cleanParagraphs: string[] = [];
+  for (const para of rawParagraphs) {
+    const lower = para.toLowerCase();
+    // Skip boilerplate headers
+    if (
+      /^(?:sinopsis|synopsis|resumen|argumento|contraportada|informaci[oó]n|acerca\s+de(?:l\s+libro)?|nota\s+editorial)[:.]?$/i.test(
+        para
+      )
+    ) {
+      continue;
+    }
+    // Skip technical/editorial credit lines commonly found in info.xhtml / sinopsis.xhtml
+    if (
+      /^(?:t[ií]tulo\s+original|editor\s+digital|aportaci[oó]n|correcci[oó]n|diseño\s+de\s+cubierta|traducci[oó]n|traductor|ilustraci[oó]n|epub\s+base|fecha\s+de\s+publicaci[oó]n|isbn|dep[oó]sito\s+legal|©|copyright|todos\s+los\s+derechos\s+reservados)\b/i.test(
+        para
+      )
+    ) {
+      continue;
+    }
+    // Skip piracy watermarks
+    if (
+      /\b(?:epublibre|lectulandia|bajui|espamobi|exvagos|papyrefb2|z-library|zlibrary|calibre-ebook\.com)\b/i.test(
+        para
+      )
+    ) {
+      continue;
+    }
+    if (normTitle && lower === normTitle) continue;
+    if (normAuthor && lower === normAuthor) continue;
+
+    cleanParagraphs.push(para);
+  }
+
+  return cleanParagraphs.join('\n\n').trim();
+}
+
+export async function extractInternalSynopsisFromZip(
+  zip: JSZip,
+  options?: { bookTitle?: string; bookAuthor?: string; bookLanguage?: string }
+): Promise<string | null> {
+  const candidates: Array<{ path: string; entry: JSZip.JSZipObject; priority: number }> = [];
+
+  for (const [entryPath, entry] of Object.entries(zip.files)) {
+    if (entry.dir) continue;
+    const normalizedPath = normalizeZipPath(entryPath);
+    const baseName = path.posix.basename(normalizedPath);
+    if (!/\.(?:xhtml|html|htm)$/i.test(baseName)) continue;
+
+    const inTextDir = /(?:^|\/)text\//i.test(normalizedPath);
+    if (/^(?:0*[_-]*)?(?:sinopsis|synopsis)(?:[_-]\d+)?\.(?:xhtml|html|htm)$/i.test(baseName)) {
+      candidates.push({ path: normalizedPath, entry, priority: inTextDir ? 1 : 2 });
+    } else if (
+      /^(?:0*[_-]*)?(?:resumen|argumento|contraportada)(?:[_-]\d+)?\.(?:xhtml|html|htm)$/i.test(baseName)
+    ) {
+      candidates.push({ path: normalizedPath, entry, priority: inTextDir ? 3 : 4 });
+    } else if (
+      /^(?:0*[_-]*)?(?:info|informacion|cubierta_info)(?:[_-]\d+)?\.(?:xhtml|html|htm)$/i.test(baseName)
+    ) {
+      candidates.push({ path: normalizedPath, entry, priority: inTextDir ? 5 : 6 });
+    }
+  }
+
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => a.priority - b.priority || a.path.localeCompare(b.path));
+
+  const requireSpanish = isSpanishLanguageTag(options?.bookLanguage, options?.bookTitle);
+
+  for (const candidate of candidates) {
+    try {
+      const rawXhtml = await candidate.entry.async('string');
+      const cleaned = extractCleanSynopsisFromXhtml(rawXhtml, {
+        bookTitle: options?.bookTitle,
+        bookAuthor: options?.bookAuthor,
+      });
+      if (cleaned.length < 25) continue;
+      if (isSynopsisContaminated(cleaned)) continue;
+      if (requireSpanish && detectSynopsisLanguage(cleaned) === 'en') continue;
+      return cleaned;
+    } catch {
+      // Ignore unreadable XHTML entry and continue checking other candidates
+    }
+  }
+
+  return null;
 }
 
 function normalizeZipPath(zipPath: string): string {
@@ -158,6 +468,9 @@ function inferMimeType(href: string, manifestMime: string, sharpFormat?: string)
   }
 }
 
+const UNVERIFIED_EXTERNAL_ID_PATTERN =
+  /^(?:urn:)?(?:calibre|uuid|kobo|google|amazon|goodreads|mobi-asin)\b/i;
+
 function extractIsbn(identifiers: unknown[]): string {
   const isbnCandidates: string[] = [];
   const fallbackCandidates: string[] = [];
@@ -167,13 +480,21 @@ function extractIsbn(identifiers: unknown[]): string {
     if (!rawValue) continue;
     const scheme = getAttr(node, 'scheme').toLowerCase();
     const idAttr = getAttr(node, 'id').toLowerCase();
+
+    if (
+      UNVERIFIED_EXTERNAL_ID_PATTERN.test(rawValue) ||
+      UNVERIFIED_EXTERNAL_ID_PATTERN.test(scheme) ||
+      /\b(?:calibre|uuid|kobo|google|amazon|goodreads|mobi-asin)\b/i.test(idAttr)
+    ) {
+      continue;
+    }
+
     const stripped = rawValue.replace(/^urn:isbn:/i, '').trim();
     const digitsOnly = stripped.replace(/[-\s]/g, '');
 
     if (
-      scheme.includes('isbn') ||
-      idAttr.includes('isbn') ||
-      /^urn:isbn:/i.test(rawValue)
+      (scheme.includes('isbn') || idAttr.includes('isbn') || /^urn:isbn:/i.test(rawValue)) &&
+      /^(97[89]\d{10}|\d{9}[\dXx])$/.test(digitsOnly)
     ) {
       isbnCandidates.push(stripped);
     } else if (/^(97[89]\d{10}|\d{9}[\dXx])$/.test(digitsOnly)) {
@@ -550,11 +871,28 @@ export async function parseEpubBuffer(
   const { series, seriesIndex, seriesSource } = extractSeries(metas, refinesById);
 
   const rawDescription = descriptions.map(getText).find(Boolean) ?? '';
-  const description = cleanDescription(rawDescription);
+  let description = cleanDescription(rawDescription);
   const publisher = publishers.map(getText).find(Boolean) ?? '';
   const date = extractDate(dates);
   const isbn = extractIsbn(identifiers);
   const language = languages.map(getText).find(Boolean) ?? '';
+
+  const rescueCheck = shouldRescueInternalSynopsis(description, language, title);
+  if (rescueCheck.shouldRescue) {
+    const rescuedSynopsis = await extractInternalSynopsisFromZip(zip, {
+      bookTitle: title,
+      bookAuthor: authors[0] ?? '',
+      bookLanguage: language,
+    });
+    if (rescuedSynopsis) {
+      description = rescuedSynopsis;
+    } else if (
+      rescueCheck.reason === 'contaminated' ||
+      rescueCheck.reason === 'english_in_spanish_book'
+    ) {
+      description = '';
+    }
+  }
 
   // 3. Extract cover image and measure real pixel dimensions + size
   let cover: EpubCover | null = null;
@@ -584,6 +922,36 @@ export async function parseEpubBuffer(
     warnings.push('Sin portada incrustada');
   }
 
+  const spine = (pkg.spine ?? {}) as XmlNode;
+  const spineRefs = toArray(spine.itemref as XmlNode | XmlNode[] | undefined);
+  const manifestById = new Map<string, XmlNode>();
+  for (const item of manifestItems) {
+    const itemId = getAttr(item, 'id');
+    if (itemId) manifestById.set(itemId, item);
+  }
+
+  let validChapterCount = 0;
+  for (const ref of spineRefs) {
+    const idref = getAttr(ref, 'idref');
+    const manifestItem = idref ? manifestById.get(idref) : undefined;
+    const href = manifestItem ? getAttr(manifestItem, 'href') : '';
+    if (!href) continue;
+    const zipTarget = resolveRelativePath(opfPath, href);
+    const entry = findZipEntry(zip, zipTarget);
+    if (entry) {
+      validChapterCount += 1;
+    }
+  }
+  if (validChapterCount === 0) {
+    const htmlEntries = Object.entries(zip.files).filter(
+      ([entryPath, entry]) =>
+        !entry.dir && /\.(?:xhtml|html|htm)$/i.test(entryPath)
+    );
+    if (htmlEntries.length === 0) {
+      warnings.push('Sin capítulos válidos en el EPUB');
+    }
+  }
+
   const id = crypto.createHash('sha1').update(filePath).digest('hex').slice(0, 16);
 
   return {
@@ -611,7 +979,13 @@ export async function parseEpubBuffer(
 
 export async function readEpubFile(filePath: string): Promise<EpubBook> {
   const resolvedPath = path.resolve(filePath);
-  const buffer = await fs.readFile(resolvedPath);
+  const handle = await fs.open(resolvedPath, 'r');
+  let buffer: Buffer;
+  try {
+    buffer = await handle.readFile();
+  } finally {
+    await handle.close();
+  }
   return parseEpubBuffer(buffer, {
     filePath: resolvedPath,
     fileName: path.basename(resolvedPath),

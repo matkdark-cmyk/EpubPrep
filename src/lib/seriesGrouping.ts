@@ -3,6 +3,7 @@ import type {
   BookNormalizationProposal,
   EpubBook,
 } from '../types/epub.ts';
+import { analyzeDuplicateBooks } from './duplicateDetector.ts';
 
 export type BlockSortMode = 'index' | 'publishYear' | 'manual';
 export type BlockOrderStatus = 'confirmed' | 'unconfirmed' | 'publishYearSuggested';
@@ -701,16 +702,6 @@ export function renumberBlockByCurrentOrder(
   return next;
 }
 
-function cleanTitleForDuplicateMatch(raw: string): string {
-  return raw
-    .replace(/\.epub$/i, '')
-    .replace(/\[[^\]]*\]/g, ' ')
-    .replace(/\([^)]*(?:epub|lectulandia|epublibre|libro|tomo|vol\.?|#|precuela|prequel|\d)[^)]*\)/gi, ' ')
-    .replace(/\s*[-–—:,]\s*(?:libro|tomo|vol\.?|volumen|parte|#)\s*\d+(?:[.,]\d+)?\s*$/i, '')
-    .replace(/\s+#\d+(?:[.,]\d+)?\s*$/i, '')
-    .trim();
-}
-
 function formatDuplicateFileSize(bytes: number): string {
   if (bytes >= 1024 * 1024) {
     return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
@@ -719,69 +710,46 @@ function formatDuplicateFileSize(bytes: number): string {
 }
 
 /**
- * Detects possible duplicates across the entire session (even when books fall into different
- * blocks, e.g. "Ditritos" vs. "Los juegos del hambre") by matching normalized title + author.
+ * Detects possible duplicates across the entire session (even across different editions,
+ * covers, misplaced tomo numbers, ES/EN titles, or separate saga blocks) while keeping
+ * legitimate split volumes (e.g. Part I & Part II) separate.
  */
 export function detectDuplicateBooks(
   books: EpubBook[],
   draftsById: Record<string, BookDraft>,
   proposalsById: Record<string, BookNormalizationProposal> = {}
 ): Record<string, DuplicateBookInfo> {
-  const groups = new Map<string, Array<{ book: EpubBook; blockName: string }>>();
-
+  const analysis = analyzeDuplicateBooks(books, draftsById, proposalsById);
+  const blockNameById = new Map<string, string>();
   for (const book of books) {
-    const draft = draftsById[book.id];
-    const titleRaw = cleanTitleForDuplicateMatch(draft?.title || book.title || book.fileName);
-    const authorRaw = draft?.author || book.authorDisplay || '';
-
-    const titleKey = normalizeGroupKey(titleRaw);
-    const authorKey = normalizeGroupKey(authorRaw);
-    if (!titleKey) continue;
-
-    const groupKey = `${titleKey}::${authorKey}`;
-    const inferred = inferSeriesFromBook(book, draft, proposalsById[book.id]);
-    const blockName = inferred.series?.trim() || 'Libros independientes';
-
-    const list = groups.get(groupKey);
-    if (list) {
-      list.push({ book, blockName });
-    } else {
-      groups.set(groupKey, [{ book, blockName }]);
-    }
+    const inferred = inferSeriesFromBook(book, draftsById[book.id], proposalsById[book.id]);
+    blockNameById.set(book.id, inferred.series?.trim() || 'Libros independientes');
   }
 
   const result: Record<string, DuplicateBookInfo> = {};
 
-  for (const [groupKey, entries] of groups.entries()) {
+  for (const group of analysis.groups) {
+    const entries = [group.recommendedKeep, ...group.recommendedDiscards.map((d) => d.book)];
     if (entries.length < 2) continue;
 
-    for (const entry of entries) {
-      const draft = draftsById[entry.book.id];
-      const selectedCover = draft?.selectedCover;
-      const width = selectedCover ? selectedCover.width : entry.book.cover?.width ?? null;
-      const height = selectedCover ? selectedCover.height : entry.book.cover?.height ?? null;
-      const coverSummary =
-        width && height
-          ? `${width} × ${height}`
-          : selectedCover || entry.book.cover
-            ? 'Portada presente'
-            : 'Sin portada';
-
-      const peers = entries.filter((e) => e.book.id !== entry.book.id);
+    for (const book of entries) {
+      const evaluation = analysis.evaluationsById[book.id];
+      const ownBlock = blockNameById.get(book.id) || 'Libros independientes';
+      const peers = entries.filter((p) => p.id !== book.id);
       const otherBlocks = Array.from(
         new Set(
           peers
-            .map((p) => p.blockName)
-            .filter((name) => normalizeGroupKey(name) !== normalizeGroupKey(entry.blockName))
+            .map((p) => blockNameById.get(p.id) || 'Libros independientes')
+            .filter((name) => normalizeGroupKey(name) !== normalizeGroupKey(ownBlock))
         )
       );
 
-      result[entry.book.id] = {
-        groupKey,
+      result[book.id] = {
+        groupKey: group.groupKey,
         count: entries.length,
-        peerIds: peers.map((p) => p.book.id),
-        coverSummary,
-        fileSizeLabel: formatDuplicateFileSize(entry.book.fileSizeBytes),
+        peerIds: peers.map((p) => p.id),
+        coverSummary: evaluation?.coverSummary ?? 'Sin portada',
+        fileSizeLabel: formatDuplicateFileSize(book.fileSizeBytes),
         otherBlocks,
       };
     }
