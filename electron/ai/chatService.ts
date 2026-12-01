@@ -19,6 +19,7 @@ import {
   clearCompletedFromWorkbench,
   executeLibraryToolCalls,
   LIBRARY_TOOL_DEFINITIONS,
+  type PendingEpubInspectRequest,
   type PersistentCollectionStore,
 } from './libraryTools.ts';
 import type { LocalLibraryAccessStore } from './localLibraryStore.ts';
@@ -27,8 +28,10 @@ import {
   completeWithAiProvider,
   getUnconfiguredMessage,
   isAiProviderConfigured,
+  parseStructuredToolFallback,
   type ProviderAdapterOptions,
   type UnifiedChatMessage,
+  type UnifiedToolCall,
 } from './providerAdapter.ts';
 import type { AiSecretStore } from './secretStore.ts';
 import { executeSeriesCleanupOnDisk } from './seriesCleanupEngine.ts';
@@ -72,6 +75,109 @@ export function isDirectWorkbenchCleanupRequest(rawMessage: string): boolean {
   );
 }
 
+export function isAffirmativeInternalReadApproval(rawMessage: string): boolean {
+  if (isAffirmativeCleanupConfirmation(rawMessage)) return true;
+  const norm = normalizeShortReply(rawMessage);
+  if (!norm || norm.length > 100) return false;
+  return /^(?:solo esta vez|permitir|permitir siempre|si permitir|si autorizo|autorizo|autorizado|leelo|si leelo|si leer|abrelo|si abrelo|si inspecciona|inspecciona|si revisa|revisalo|si revisalo)(?:\b|$)/.test(
+    norm
+  );
+}
+
+export function isAlwaysGrantInternalReadApproval(rawMessage: string): boolean {
+  const norm = normalizeShortReply(rawMessage);
+  return /\b(?:permitir\s+siempre|siempre\s+permitir|autorizar\s+siempre|permitelo\s+siempre)\b/.test(
+    norm
+  );
+}
+
+/**
+ * Fallback JSON parser for models without native tool_calls support.
+ * Supports {"reply":"...","tool_calls":[{"name":"inspect_epub_content","arguments":{...}}]}
+ * as well as single-tool JSON objects {"tool"|"name":"inspect_epub_content","arguments":{...}}
+ * and stringified arguments payloads.
+ */
+export function parseChatToolFallback(rawText: string): {
+  text: string;
+  toolCalls: UnifiedToolCall[];
+} | null {
+  const standard = parseStructuredToolFallback(rawText);
+  if (standard && standard.toolCalls.length > 0) {
+    return standard;
+  }
+
+  const trimmed = rawText.trim();
+  const fencedMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fencedMatch ? fencedMatch[1].trim() : trimmed;
+  if (!candidate.startsWith('{') || !candidate.endsWith('}')) return null;
+
+  try {
+    const parsed = JSON.parse(candidate) as {
+      reply?: unknown;
+      tool_calls?: Array<{ name?: unknown; arguments?: unknown }>;
+      tool?: unknown;
+      name?: unknown;
+      arguments?: unknown;
+    };
+
+    const parseArgs = (rawArgs: unknown): Record<string, unknown> => {
+      if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+        return rawArgs as Record<string, unknown>;
+      }
+      if (typeof rawArgs === 'string' && rawArgs.trim().startsWith('{')) {
+        try {
+          const obj = JSON.parse(rawArgs);
+          if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+            return obj as Record<string, unknown>;
+          }
+        } catch {
+          return {};
+        }
+      }
+      return {};
+    };
+
+    if (Array.isArray(parsed.tool_calls)) {
+      const toolCalls: UnifiedToolCall[] = parsed.tool_calls
+        .filter((tc) => typeof tc?.name === 'string' && tc.name.trim().length > 0)
+        .map((tc, index) => ({
+          id: `fallback_call_${index + 1}`,
+          name: String(tc.name).trim(),
+          arguments: parseArgs(tc.arguments),
+        }));
+      if (toolCalls.length > 0) {
+        return {
+          text: typeof parsed.reply === 'string' ? parsed.reply.trim() : '',
+          toolCalls,
+        };
+      }
+    }
+
+    const singleName =
+      typeof parsed.tool === 'string' && parsed.tool.trim()
+        ? parsed.tool.trim()
+        : typeof parsed.name === 'string' && parsed.name.trim()
+          ? parsed.name.trim()
+          : '';
+    if (singleName) {
+      return {
+        text: typeof parsed.reply === 'string' ? parsed.reply.trim() : '',
+        toolCalls: [
+          {
+            id: 'fallback_call_1',
+            name: singleName,
+            arguments: parseArgs(parsed.arguments),
+          },
+        ],
+      };
+    }
+
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Decoupled session orchestrator combining PersonaManager, Multi-Provider AI Adapter,
  * Library Tools (including read-only catalog search, permission-gated local library scan,
@@ -95,6 +201,9 @@ export class AiChatService {
   private sessionId: string = randomUUID();
   private pendingCleanupPlan: SeriesCleanupPlan | null = null;
   private pendingWorkbenchCleanupPlan: WorkbenchCleanupPlan | null = null;
+  private pendingEpubInspectRequest:
+    | (PendingEpubInspectRequest & { originalUserMessage: string })
+    | null = null;
   private sessionDiscardedBookIds = new Set<string>();
   private sessionDiscardedFilePaths = new Set<string>();
 
@@ -148,6 +257,16 @@ export class AiChatService {
     this.pendingWorkbenchCleanupPlan = null;
   }
 
+  public getPendingEpubInspectRequest():
+    | (PendingEpubInspectRequest & { originalUserMessage: string })
+    | null {
+    return this.pendingEpubInspectRequest;
+  }
+
+  public clearPendingEpubInspectRequest(): void {
+    this.pendingEpubInspectRequest = null;
+  }
+
   public recordCompletedWorkbenchClear(clearedBookIds: string[]): void {
     this.pendingWorkbenchCleanupPlan = null;
     for (const id of clearedBookIds) {
@@ -166,6 +285,7 @@ export class AiChatService {
     this.sessionId = randomUUID();
     this.pendingCleanupPlan = null;
     this.pendingWorkbenchCleanupPlan = null;
+    this.pendingEpubInspectRequest = null;
     this.sessionDiscardedBookIds.clear();
     this.sessionDiscardedFilePaths.clear();
     const mode = this.persona.resetToLibrarian();
@@ -216,6 +336,7 @@ export class AiChatService {
       this.history = [];
       this.pendingCleanupPlan = null;
       this.pendingWorkbenchCleanupPlan = null;
+      this.pendingEpubInspectRequest = null;
       return {
         reply: evaluation.transitionReply ?? '',
         mode: evaluation.mode,
@@ -373,6 +494,177 @@ export class AiChatService {
       }
     }
 
+    // 1d. Deterministic confirmation / cancellation of a pending internal EPUB read (inspect_epub_content)
+    if (evaluation.mode === 'librarian' && this.pendingEpubInspectRequest) {
+      if (isNegativeCleanupReply(trimmed)) {
+        this.pendingEpubInspectRequest = null;
+        const cancelReply =
+          'Entendido, no abriré el contenido interno de los archivos .epub. Seguiremos trabajando únicamente con los metadatos visibles en la mesa.';
+        this.history = [
+          ...this.history.slice(-MAX_HISTORY_MESSAGES),
+          { role: 'user' as const, content: trimmed },
+          { role: 'assistant' as const, content: cancelReply },
+        ].slice(-MAX_HISTORY_MESSAGES);
+        return {
+          reply: cancelReply,
+          mode: 'librarian',
+          assistantName: config.assistantName,
+          modeChanged: false,
+          actions: [],
+        };
+      }
+
+      const approvedByUiOrChat =
+        request.oneTimeEpubInternalReadApproval === true ||
+        isAffirmativeInternalReadApproval(trimmed);
+
+      if (approvedByUiOrChat) {
+        const pendingInspect = this.pendingEpubInspectRequest;
+        this.pendingEpubInspectRequest = null;
+
+        if (isAlwaysGrantInternalReadApproval(trimmed)) {
+          this.localLibraryStore?.saveEpubInternalReadPermission('granted_always');
+        }
+
+        const filteredBooksForInspect = request.books.filter(
+          (b) => !this.sessionDiscardedBookIds.has(b.id)
+        );
+        const localLibraryConfig: LocalLibraryAccessConfig =
+          this.localLibraryStore?.getConfig() ?? {
+            libraryPath: '',
+            pathKind: null,
+            permission: 'unset',
+            epubInternalReadPermission: 'unset',
+            updatedAt: '',
+          };
+
+        const execResult = await executeLibraryToolCalls(
+          [
+            {
+              id: `approved_inspect_${Date.now()}`,
+              name: 'inspect_epub_content',
+              arguments: {
+                bookIds: pendingInspect.bookIds,
+                mode: pendingInspect.mode,
+                reason: pendingInspect.reason,
+              },
+            },
+          ],
+          {
+            books: filteredBooksForInspect,
+            draftsById: request.draftsById,
+            proposalsById: request.proposalsById,
+            defaultDestinationPath: request.defaultDestinationPath,
+            aiConfig: config,
+            adapterOptions: this.adapterOptions,
+            searchSources: this.getSearchSources?.(),
+            localLibraryConfig,
+            duplicateQuarantineConfig: this.getEffectiveQuarantineConfig(),
+            collectionStore: this.collectionStore,
+            userValidatedOneTimeInternalReadApproval: true,
+            discardedBookIds: this.sessionDiscardedBookIds,
+            discardedFilePaths: this.sessionDiscardedFilePaths,
+            providerTimeoutMs: this.providerTimeoutMs,
+            onToolProgress: callbacks?.onToolProgress,
+          }
+        );
+
+        let continuedReply = '';
+        if (isAiProviderConfigured(config) && execResult.readOnlyToolReports.length > 0) {
+          callbacks?.onToolProgress?.('Analizando contenido interno del EPUB…');
+          try {
+            const libraryContext =
+              request.libraryContext.length > 0
+                ? request.libraryContext.filter(
+                    (item) => !this.sessionDiscardedBookIds.has(item.bookId)
+                  )
+                : buildLightweightLibraryContext(
+                    filteredBooksForInspect,
+                    request.draftsById,
+                    request.proposalsById
+                  );
+            const systemPrompt = this.persona.buildSystemPrompt(
+              {
+                assistantName: config.assistantName,
+                returnLibraryPhrase: config.returnLibraryPhrase,
+              },
+              libraryContext
+            );
+            const effectiveSessionId = request.sessionId?.trim() || this.sessionId;
+            const toolPayloadSummary = JSON.stringify({
+              originalUserRequest: pendingInspect.originalUserMessage,
+              readOnlyToolReports: execResult.readOnlyToolReports,
+            });
+            const synthesis = await completeWithAiProvider(
+              config,
+              {
+                systemPrompt,
+                messages: [
+                  ...this.history.slice(-MAX_HISTORY_MESSAGES),
+                  { role: 'user', content: pendingInspect.originalUserMessage },
+                  {
+                    role: 'assistant',
+                    content:
+                      'El usuario autorizó la lectura interna en solo lectura y acabo de inspeccionar los archivos .epub solicitados.',
+                  },
+                  {
+                    role: 'user',
+                    content: `Resultados JSON de inspect_epub_content tras aprobación del usuario (continúa tu respuesta de forma clara, útil y en español sin pegar JSON crudo):\n${toolPayloadSummary}`,
+                  },
+                ],
+                sessionId: effectiveSessionId,
+              },
+              this.adapterOptions
+            );
+            if (synthesis.text.trim()) {
+              continuedReply = synthesis.text.trim();
+            }
+          } catch {
+            // Fall back cleanly to deterministic Spanish summary below
+          }
+        }
+
+        if (!continuedReply) {
+          const okItems = (execResult.epubInspectResult?.results ?? []).filter((r) => r.ok && r.data);
+          if (okItems.length > 0) {
+            const lines = okItems.map((item) => {
+              const data = item.data!;
+              if (data.mode === 'structural') {
+                const capPreview =
+                  data.chapterTitles.length > 0
+                    ? `Capítulos detectados (${data.chapterTitles.length}): ${data.chapterTitles.slice(0, 5).join(', ')}`
+                    : 'Sin títulos de capítulos detectados.';
+                const synPreview = data.sinopsis
+                  ? `Sinopsis: ${data.sinopsis.slice(0, 220)}${data.sinopsis.length > 220 ? '…' : ''}`
+                  : 'Sin sinopsis interna.';
+                return `• **${item.title}** (${item.fileName}): ${synPreview} | ${capPreview}`;
+              }
+              return `• **${item.title}** (${item.fileName}): extracto leído (${data.charCount} caracteres${data.truncated ? ', truncado al límite de 4500' : ''}).`;
+            });
+            continuedReply = `Listo, ya inspeccioné el contenido interno en modo solo lectura:\n\n${lines.join('\n')}`;
+          } else {
+            continuedReply =
+              execResult.summaries.join('\n') ||
+              'No se pudo extraer contenido interno de los archivos solicitados.';
+          }
+        }
+
+        this.history = [
+          ...this.history.slice(-MAX_HISTORY_MESSAGES),
+          { role: 'user' as const, content: trimmed },
+          { role: 'assistant' as const, content: continuedReply },
+        ].slice(-MAX_HISTORY_MESSAGES);
+
+        return {
+          reply: continuedReply,
+          mode: 'librarian',
+          assistantName: config.assistantName,
+          modeChanged: false,
+          actions: execResult.actions,
+        };
+      }
+    }
+
     // 2. Clean graceful handling when no AI API key / local endpoint is configured
     if (!isAiProviderConfigured(config)) {
       return {
@@ -430,6 +722,16 @@ export class AiChatService {
       );
 
       let effectiveToolCalls = completion.toolCalls;
+      let finalReply = completion.text;
+
+      if (activeMode === 'librarian' && effectiveToolCalls.length === 0 && completion.text) {
+        const fallbackParsed = parseChatToolFallback(completion.text);
+        if (fallbackParsed && fallbackParsed.toolCalls.length > 0) {
+          effectiveToolCalls = fallbackParsed.toolCalls;
+          finalReply = fallbackParsed.text;
+        }
+      }
+
       if (
         activeMode === 'librarian' &&
         effectiveToolCalls.length === 0 &&
@@ -448,7 +750,6 @@ export class AiChatService {
       let pendingConfirmation: AiChatResponse['pendingConfirmation'];
       let catalogResults: CatalogSourceItem[] | undefined;
       let libraryAccessPrompt: AiLibraryAccessPrompt | undefined;
-      let finalReply = completion.text;
 
       if (activeMode === 'librarian' && effectiveToolCalls.length > 0) {
         const localLibraryConfig: LocalLibraryAccessConfig =
@@ -456,6 +757,7 @@ export class AiChatService {
             libraryPath: '',
             pathKind: null,
             permission: 'unset',
+            epubInternalReadPermission: 'unset',
             updatedAt: '',
           };
         const quarantineConfig = this.getEffectiveQuarantineConfig();
@@ -472,6 +774,8 @@ export class AiChatService {
           duplicateQuarantineConfig: quarantineConfig,
           collectionStore: this.collectionStore,
           userValidatedOneTimeApproval: request.oneTimeLibraryApproval === true,
+          userValidatedOneTimeInternalReadApproval:
+            request.oneTimeEpubInternalReadApproval === true,
           // Never allow LLM tool calls to bypass explicit confirmation; affirmative turns are validated above
           userConfirmedCleanup: false,
           confirmedPendingCleanupPlan: null,
@@ -486,6 +790,15 @@ export class AiChatService {
         actions = execResult.actions;
         pendingConfirmation = execResult.pendingConfirmation;
         catalogResults = execResult.crossReferencedCatalog;
+
+        if (execResult.pendingInspectRequest) {
+          this.pendingEpubInspectRequest = {
+            ...execResult.pendingInspectRequest,
+            originalUserMessage: trimmed,
+          };
+        } else if (execResult.epubInspectResult?.status === 'ok') {
+          this.pendingEpubInspectRequest = null;
+        }
 
         if (execResult.cleanupPlan) {
           this.pendingCleanupPlan = execResult.cleanupPlan;
@@ -563,7 +876,11 @@ export class AiChatService {
         }
 
         if (!finalReply) {
-          if (execResult.cleanupPlan) {
+          if (execResult.pendingInspectRequest) {
+            const reqInspect = execResult.pendingInspectRequest;
+            const fileNames = reqInspect.files.map((f) => `«${f.fileName}»`).join(', ');
+            finalReply = `Antes de leer por dentro ${fileNames} (modo solo lectura) para ${reqInspect.reason.toLowerCase()}, necesito tu permiso. ¿Autorizas esta lectura interna?`;
+          } else if (execResult.cleanupPlan) {
             const p = execResult.cleanupPlan;
             finalReply =
               p.discardItems.length > 0
@@ -585,6 +902,12 @@ export class AiChatService {
             finalReply =
               execResult.summaries.join('\n') ||
               'Listo, he procesado tu solicitud en la mesa de edición.';
+          }
+        } else if (execResult.pendingInspectRequest) {
+          if (!finalReply.includes('¿')) {
+            const reqInspect = execResult.pendingInspectRequest;
+            const fileNames = reqInspect.files.map((f) => `«${f.fileName}»`).join(', ');
+            finalReply = `${finalReply}\n\nAntes de abrir ${fileNames} en modo solo lectura (${reqInspect.reason}), necesito tu confirmación. ¿Me autorizas a leer su contenido interno?`;
           }
         } else if (execResult.cleanupPlan) {
           if (

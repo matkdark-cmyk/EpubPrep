@@ -22,6 +22,8 @@ import type {
   DuplicateDestinationMode,
   DuplicateQuarantineConfig,
   EpubBook,
+  EpubInternalReadMode,
+  EpubInternalsResult,
   EpubPrepApi,
   ExportBatchSummary,
   ExportBookRequest,
@@ -170,7 +172,19 @@ const epubPrepApi: EpubPrepApi = {
   saveLocalLibraryAccess: (partial: {
     libraryPath?: string;
     permission?: LocalLibraryPermission;
+    epubInternalReadPermission?: LocalLibraryPermission;
   }): Promise<LocalLibraryAccessConfig> => ipcRenderer.invoke('library:save-access', partial),
+  getEpubInternalReadPermission: (): Promise<LocalLibraryPermission> =>
+    ipcRenderer.invoke('library:get-epub-internal-permission'),
+  saveEpubInternalReadPermission: (
+    permission: LocalLibraryPermission
+  ): Promise<LocalLibraryAccessConfig> =>
+    ipcRenderer.invoke('library:save-epub-internal-permission', permission),
+  readEpubInternals: (
+    filePath: string,
+    mode: EpubInternalReadMode
+  ): Promise<EpubInternalsResult> =>
+    ipcRenderer.invoke('epub:read-internals', { filePath, mode }),
   pickLocalLibraryTarget: (
     mode?: 'directory' | 'sqlite'
   ): Promise<LocalLibraryAccessConfig | null> => ipcRenderer.invoke('library:pick-target', mode),

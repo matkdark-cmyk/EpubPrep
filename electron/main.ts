@@ -22,6 +22,7 @@ import {
   PersistentCollectionStore,
 } from './ai/workbenchCollectionStore.ts';
 import { createUserDataDatabase, type EpubPrepDatabase } from './db/sqlite.ts';
+import { readEpubInternals } from './epub/epubInternalReader.ts';
 import { scanEpubPaths } from './epub/reader.ts';
 import {
   cleanupOrphanedTempFiles,
@@ -71,6 +72,8 @@ import type {
   DuplicateDestinationMode,
   DuplicateQuarantineConfig,
   EpubBook,
+  EpubInternalReadMode,
+  EpubInternalsResult,
   ExportBatchSummary,
   ExportBookRequest,
   LocalLibraryAccessConfig,
@@ -937,6 +940,7 @@ function registerIpcHandlers(): void {
           message: typeof req?.message === 'string' ? req.message : '',
           sessionId: typeof req?.sessionId === 'string' ? req.sessionId : undefined,
           oneTimeLibraryApproval: req?.oneTimeLibraryApproval === true,
+          oneTimeEpubInternalReadApproval: req?.oneTimeEpubInternalReadApproval === true,
           hasPendingWorkbenchCleanup: req?.hasPendingWorkbenchCleanup === true,
           books: Array.isArray(req?.books) ? req.books : [],
           draftsById: req?.draftsById && typeof req.draftsById === 'object' ? req.draftsById : {},
@@ -1046,7 +1050,44 @@ function registerIpcHandlers(): void {
       )
         ? obj.permission
         : undefined;
-      return getLocalLibraryStore().saveConfig({ libraryPath, permission });
+      const epubInternalReadPermission: LocalLibraryPermission | undefined =
+        isValidLocalLibraryPermission(obj.epubInternalReadPermission)
+          ? obj.epubInternalReadPermission
+          : undefined;
+      return getLocalLibraryStore().saveConfig({
+        libraryPath,
+        permission,
+        epubInternalReadPermission,
+      });
+    }
+  );
+
+  ipcMain.handle('library:get-epub-internal-permission', (): LocalLibraryPermission => {
+    return getLocalLibraryStore().getEpubInternalReadPermission();
+  });
+
+  ipcMain.handle(
+    'library:save-epub-internal-permission',
+    (_event, permission: unknown): LocalLibraryAccessConfig => {
+      if (!isValidLocalLibraryPermission(permission)) {
+        return getLocalLibraryStore().getConfig();
+      }
+      return getLocalLibraryStore().saveEpubInternalReadPermission(permission);
+    }
+  );
+
+  ipcMain.handle(
+    'epub:read-internals',
+    async (_event, payload: unknown): Promise<EpubInternalsResult> => {
+      const req =
+        payload && typeof payload === 'object'
+          ? (payload as { filePath?: unknown; mode?: unknown })
+          : {};
+      if (typeof req.filePath !== 'string' || !req.filePath.trim()) {
+        throw new Error('Ruta de archivo EPUB inválida para lectura interna.');
+      }
+      const mode: EpubInternalReadMode = req.mode === 'excerpt' ? 'excerpt' : 'structural';
+      return readEpubInternals(req.filePath.trim(), mode);
     }
   );
 

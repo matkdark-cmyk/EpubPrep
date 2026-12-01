@@ -16,8 +16,13 @@ import type {
   DuplicateDestinationMode,
   DuplicateQuarantineConfig,
   EpubBook,
+  EpubInternalReadMode,
+  InspectEpubContentItemResult,
+  InspectEpubContentResult,
+  InspectEpubContentTarget,
   LibraryBookSummaryItem,
   LocalLibraryAccessConfig,
+  LocalLibraryPermission,
   ScanLocalLibraryResult,
   SearchCatalogSourcesResult,
   SearchSourceConfig,
@@ -27,6 +32,7 @@ import type {
   SeriesCleanupPlan,
   WorkbenchCleanupPlan,
 } from '../../src/types/epub.ts';
+import { readEpubInternals } from '../epub/epubInternalReader.ts';
 import {
   autoOptimizeBooksBatch,
   scoreCoverCandidate,
@@ -61,6 +67,7 @@ export {
   executeSeriesCleanupOnDisk,
   PersistentCollectionStore,
   previewWorkbenchCleanup,
+  readEpubInternals,
   scanLocalLibrary,
   searchCatalogSources,
 };
@@ -296,6 +303,33 @@ export const LIBRARY_TOOL_DEFINITIONS: UnifiedToolDefinition[] = [
       required: ['confirmed'],
     },
   },
+  {
+    name: 'inspect_epub_content',
+    description:
+      'Abre uno o varios archivos .epub de la mesa en modo estrictamente de solo lectura (cerrando descriptores inmediatamente) para extraer su estructura interna (mode: "structural": content.opf, tabla de contenidos, sinopsis.xhtml, info.xhtml, portadilla.xhtml y títulos de capítulos) o un extracto en texto plano sin HTML de los primeros capítulos (mode: "excerpt", máx. 4500 caracteres). Respeta la compuerta de permiso `epubInternalReadPermission`; si no hay permiso activo, solicita confirmación estructurada antes de abrir los archivos.',
+    parameters: {
+      type: 'object',
+      properties: {
+        bookIds: {
+          type: 'array',
+          description: 'Lista de IDs (o nombres de archivo/títulos) de los libros en la mesa a inspeccionar.',
+          items: { type: 'string', description: 'ID del libro en la mesa.' },
+        },
+        mode: {
+          type: 'string',
+          enum: ['structural', 'excerpt'],
+          description:
+            'Nivel de lectura: "structural" (content.opf, TOC, sinopsis/info/portadilla y capítulos) o "excerpt" (sinopsis + primeros capítulos en texto plano, máximo 4500 caracteres).',
+        },
+        reason: {
+          type: 'string',
+          description:
+            'Motivo breve en español por el cual se necesita inspeccionar el contenido interno del EPUB.',
+        },
+      },
+      required: ['bookIds', 'mode'],
+    },
+  },
 ];
 
 /**
@@ -361,6 +395,8 @@ export interface ToolExecutionContext {
   duplicateQuarantineConfig?: DuplicateQuarantineConfig;
   collectionStore?: PersistentCollectionStore;
   userValidatedOneTimeApproval?: boolean;
+  /** Strictly set only after explicit UI or conversational user approval for internal EPUB inspection */
+  userValidatedOneTimeInternalReadApproval?: boolean;
   /** Strictly set only after explicit user confirmation of a previously shown plan */
   userConfirmedCleanup?: boolean;
   confirmedPendingCleanupPlan?: SeriesCleanupPlan | null;
@@ -369,15 +405,25 @@ export interface ToolExecutionContext {
   executeCleanupOnDisk?: (
     request: SeriesCleanupExecuteRequest
   ) => Promise<SeriesCleanupExecuteResult>;
+  readEpubInternalsFn?: typeof readEpubInternals;
   discardedBookIds?: Iterable<string>;
   discardedFilePaths?: Iterable<string>;
   providerTimeoutMs?: number;
   onToolProgress?: (message: string) => void;
 }
 
+export interface PendingEpubInspectRequest {
+  bookIds: string[];
+  mode: EpubInternalReadMode;
+  reason: string;
+  files: InspectEpubContentTarget[];
+}
+
 export interface ToolExecutionOutput {
   actions: AiAppliedToolAction[];
   pendingConfirmation?: AiPendingConfirmation;
+  pendingInspectRequest?: PendingEpubInspectRequest;
+  epubInspectResult?: InspectEpubContentResult;
   cleanupPlan?: SeriesCleanupPlan;
   cleanupExecutedResult?: SeriesCleanupExecuteResult;
   workbenchCleanupPlan?: WorkbenchCleanupPlan;
@@ -439,6 +485,8 @@ export async function executeLibraryToolCalls(
   const actions: AiAppliedToolAction[] = [];
   const summaries: string[] = [];
   let pendingConfirmation: AiPendingConfirmation | undefined;
+  let pendingInspectRequest: PendingEpubInspectRequest | undefined;
+  let epubInspectResult: InspectEpubContentResult | undefined;
   let cleanupPlan: SeriesCleanupPlan | undefined;
   let cleanupExecutedResult: SeriesCleanupExecuteResult | undefined;
   let workbenchCleanupPlan: WorkbenchCleanupPlan | undefined;
@@ -920,6 +968,177 @@ export async function executeLibraryToolCalls(
       summaries.push(clearResult.summary);
       continue;
     }
+
+    if (call.name === 'inspect_epub_content') {
+      const mode: EpubInternalReadMode =
+        call.arguments.mode === 'excerpt' ? 'excerpt' : 'structural';
+      const rawBookIdList: string[] = Array.isArray(call.arguments.bookIds)
+        ? call.arguments.bookIds.filter((id): id is string => typeof id === 'string')
+        : typeof call.arguments.bookId === 'string'
+          ? [call.arguments.bookId]
+          : [];
+
+      const resolvedIds: string[] = [];
+      const seenIds = new Set<string>();
+      for (const rawId of rawBookIdList) {
+        const resolved = resolveBookIdFromModelArg(rawId, bookMap, activeBooks, context.draftsById);
+        if (resolved && !seenIds.has(resolved)) {
+          seenIds.add(resolved);
+          resolvedIds.push(resolved);
+        }
+      }
+
+      if (resolvedIds.length === 0 && activeBooks.length === 1) {
+        resolvedIds.push(activeBooks[0].id);
+      }
+
+      const reason =
+        typeof call.arguments.reason === 'string' && call.arguments.reason.trim().length > 0
+          ? call.arguments.reason.trim()
+          : mode === 'excerpt'
+            ? 'Leer la sinopsis y un extracto en texto plano de los primeros capítulos (máx. 4500 caracteres) para identificar la obra y verificar sus metadatos.'
+            : 'Inspeccionar content.opf, tabla de contenidos, sinopsis interna y lista de capítulos para verificar sinopsis y orden.';
+
+      const effectivePermission: LocalLibraryPermission =
+        context.localLibraryConfig?.epubInternalReadPermission ?? 'unset';
+
+      if (resolvedIds.length === 0) {
+        epubInspectResult = {
+          status: 'error',
+          mode,
+          permission: effectivePermission,
+          reason,
+          requestedBooks: [],
+          results: [],
+          note: 'No se encontró en la mesa de trabajo ningún archivo .epub coincidente con los identificadores solicitados.',
+        };
+        readOnlyToolReports.push({
+          toolName: 'inspect_epub_content',
+          payload: epubInspectResult,
+        });
+        summaries.push(epubInspectResult.note!);
+        continue;
+      }
+
+      const targetBooks = resolvedIds
+        .map((id) => bookMap.get(id))
+        .filter((b): b is EpubBook => Boolean(b));
+      const requestedTargets: InspectEpubContentTarget[] = targetBooks.map((b) => ({
+        bookId: b.id,
+        fileName: b.fileName,
+        title: context.draftsById[b.id]?.title || b.title || b.fileName,
+      }));
+
+      // Permission gate enforced strictly in main-process logic (never trusting LLM tool args)
+      const hasActivePermission =
+        effectivePermission === 'granted_always' ||
+        context.userValidatedOneTimeInternalReadApproval === true;
+
+      if (!hasActivePermission) {
+        const modeLabel =
+          mode === 'excerpt'
+            ? 'extracto inicial en texto plano (sinopsis y primeros capítulos, máx. 4500 caracteres)'
+            : 'estructura interna (content.opf, tabla de contenidos, sinopsis.xhtml, info.xhtml, portadilla.xhtml y capítulos)';
+
+        epubInspectResult = {
+          status: 'needs_permission',
+          mode,
+          permission: effectivePermission,
+          reason,
+          requestedBooks: requestedTargets,
+          results: [],
+          note:
+            effectivePermission === 'denied'
+              ? 'La lectura interna de EPUB está desactivada en tus preferencias. Puedes autorizarla puntualmente o activarla desde la tarjeta.'
+              : 'Se requiere tu confirmación explícita antes de abrir el contenido interno del archivo .epub en modo solo lectura.',
+        };
+
+        pendingInspectRequest = {
+          bookIds: targetBooks.map((b) => b.id),
+          mode,
+          reason,
+          files: requestedTargets,
+        };
+
+        pendingConfirmation = {
+          id: `confirm_inspect_epub_${Date.now()}`,
+          toolName: 'inspect_epub_content',
+          title: 'Permiso para leer el interior del archivo EPUB',
+          summary: `Necesito tu permiso de solo lectura para inspeccionar ${requestedTargets.length === 1 ? '1 archivo .epub' : `${requestedTargets.length} archivos .epub`} en modo ${modeLabel}. Motivo: ${reason}`,
+          details: requestedTargets.map(
+            (t) => `«${t.fileName}» (${t.title}) — Solo lectura, sin modificar ni bloquear el archivo`
+          ),
+          payload: {
+            bookIds: targetBooks.map((b) => b.id),
+            inspectMode: mode,
+            inspectReason: reason,
+            inspectFiles: requestedTargets,
+            permissionScope: 'epub_internal_read',
+          },
+          status: 'pending',
+        };
+
+        const fileListLabel = requestedTargets.map((t) => `«${t.fileName}»`).join(', ');
+        summaries.push(
+          `Para continuar necesito leer por dentro ${fileListLabel} (${modeLabel}) con el fin de: ${reason} ¿Me autorizas a abrirlo en modo solo lectura?`
+        );
+        continue;
+      }
+
+      context.onToolProgress?.(
+        mode === 'excerpt'
+          ? 'Leyendo extracto interno del EPUB en modo solo lectura…'
+          : 'Inspeccionando estructura interna del EPUB en modo solo lectura…'
+      );
+
+      const readerFn = context.readEpubInternalsFn ?? readEpubInternals;
+      const itemResults: InspectEpubContentItemResult[] = [];
+      for (const book of targetBooks) {
+        const displayTitle = context.draftsById[book.id]?.title || book.title || book.fileName;
+        try {
+          const data = await readerFn(book.filePath, mode);
+          itemResults.push({
+            bookId: book.id,
+            fileName: book.fileName,
+            title: displayTitle,
+            ok: true,
+            data,
+          });
+        } catch (error) {
+          itemResults.push({
+            bookId: book.id,
+            fileName: book.fileName,
+            title: displayTitle,
+            ok: false,
+            error:
+              error instanceof Error
+                ? error.message
+                : 'No se pudo leer el contenido interno del archivo EPUB.',
+          });
+        }
+      }
+
+      const succeededCount = itemResults.filter((r) => r.ok).length;
+      epubInspectResult = {
+        status: succeededCount > 0 ? 'ok' : 'error',
+        mode,
+        permission: effectivePermission,
+        reason,
+        requestedBooks: requestedTargets,
+        results: itemResults,
+        note:
+          succeededCount > 0
+            ? `Lectura interna completada en modo ${mode} para ${succeededCount} de ${itemResults.length} archivo(s).`
+            : 'No se pudo leer el contenido interno de ninguno de los archivos solicitados.',
+      };
+
+      readOnlyToolReports.push({
+        toolName: 'inspect_epub_content',
+        payload: epubInspectResult,
+      });
+      summaries.push(epubInspectResult.note!);
+      continue;
+    }
   }
 
   let crossReferencedCatalog: CatalogSourceItem[] | undefined;
@@ -963,6 +1182,8 @@ export async function executeLibraryToolCalls(
   return {
     actions,
     pendingConfirmation,
+    pendingInspectRequest,
+    epubInspectResult,
     cleanupPlan,
     cleanupExecutedResult,
     workbenchCleanupPlan,

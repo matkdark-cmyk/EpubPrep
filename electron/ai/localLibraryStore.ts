@@ -55,6 +55,7 @@ export class LocalLibraryAccessStore {
           libraryPath: '',
           pathKind: null,
           permission: 'unset',
+          epubInternalReadPermission: 'unset',
           updatedAt: '',
         };
       }
@@ -65,11 +66,17 @@ export class LocalLibraryAccessStore {
       const permission: LocalLibraryPermission = isValidLocalLibraryPermission(parsed.permission)
         ? parsed.permission
         : 'unset';
+      const epubInternalReadPermission: LocalLibraryPermission = isValidLocalLibraryPermission(
+        parsed.epubInternalReadPermission
+      )
+        ? parsed.epubInternalReadPermission
+        : 'unset';
 
       return {
         libraryPath,
         pathKind,
         permission,
+        epubInternalReadPermission,
         updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : '',
       };
     } catch {
@@ -77,14 +84,26 @@ export class LocalLibraryAccessStore {
         libraryPath: '',
         pathKind: null,
         permission: 'unset',
+        epubInternalReadPermission: 'unset',
         updatedAt: '',
       };
     }
   }
 
+  public getEpubInternalReadPermission(): LocalLibraryPermission {
+    return this.getConfig().epubInternalReadPermission ?? 'unset';
+  }
+
+  public saveEpubInternalReadPermission(
+    epubInternalReadPermission: LocalLibraryPermission
+  ): LocalLibraryAccessConfig {
+    return this.saveConfig({ epubInternalReadPermission });
+  }
+
   public saveConfig(partial: {
     libraryPath?: string;
     permission?: LocalLibraryPermission;
+    epubInternalReadPermission?: LocalLibraryPermission;
   }): LocalLibraryAccessConfig {
     const current = this.getConfig();
     const nextPath =
@@ -101,10 +120,22 @@ export class LocalLibraryAccessStore {
       nextPermission = 'unset';
     }
 
+    const currentInternalPerm: LocalLibraryPermission = isValidLocalLibraryPermission(
+      current.epubInternalReadPermission
+    )
+      ? current.epubInternalReadPermission
+      : 'unset';
+    const nextEpubInternalReadPermission: LocalLibraryPermission = isValidLocalLibraryPermission(
+      partial.epubInternalReadPermission
+    )
+      ? partial.epubInternalReadPermission
+      : currentInternalPerm;
+
     const updated: LocalLibraryAccessConfig = {
       libraryPath: nextPath,
       pathKind: nextKind,
       permission: nextPermission,
+      epubInternalReadPermission: nextEpubInternalReadPermission,
       updatedAt: new Date().toISOString(),
     };
 
@@ -118,6 +149,7 @@ export class LocalLibraryAccessStore {
       libraryPath: '',
       pathKind: null,
       permission: 'unset',
+      epubInternalReadPermission: 'unset',
       updatedAt: new Date().toISOString(),
     };
     try {

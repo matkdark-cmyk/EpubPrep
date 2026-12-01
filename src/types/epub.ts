@@ -515,7 +515,8 @@ export type AiToolName =
   | 'preview_workbench_cleanup'
   | 'clear_completed_from_workbench'
   | 'search_catalog_sources'
-  | 'scan_local_library';
+  | 'scan_local_library'
+  | 'inspect_epub_content';
 
 export interface PersistentCollectionEntry {
   key: string;
@@ -679,12 +680,79 @@ export interface SeriesCleanupExecuteResult {
 
 export type LocalLibraryPermission = 'unset' | 'ask_every_time' | 'granted_always' | 'denied';
 export type LocalLibraryPathKind = 'directory' | 'sqlite' | null;
+export type EpubInternalReadMode = 'structural' | 'excerpt';
+
+export interface EpubTocEntry {
+  title: string;
+  href?: string;
+  level: number;
+}
+
+export interface EpubStructuralInternals {
+  filePath: string;
+  fileName: string;
+  mode: 'structural';
+  opfPath: string;
+  contentOpf: string;
+  tocSourcePath: string | null;
+  tocRaw: string;
+  tocEntries: EpubTocEntry[];
+  sinopsisPath: string | null;
+  sinopsis: string;
+  infoPath: string | null;
+  info: string;
+  portadillaPath: string | null;
+  portadilla: string;
+  chapterTitles: string[];
+}
+
+export interface EpubExcerptInternals {
+  filePath: string;
+  fileName: string;
+  mode: 'excerpt';
+  opfPath: string;
+  sinopsisPath: string | null;
+  sinopsis: string;
+  excerptText: string;
+  charCount: number;
+  truncated: boolean;
+  chaptersSampled: string[];
+  chapterTitles: string[];
+}
+
+export type EpubInternalsResult = EpubStructuralInternals | EpubExcerptInternals;
 
 export interface LocalLibraryAccessConfig {
   libraryPath: string;
   pathKind: LocalLibraryPathKind;
   permission: LocalLibraryPermission;
+  epubInternalReadPermission?: LocalLibraryPermission;
   updatedAt: string;
+}
+
+export interface InspectEpubContentTarget {
+  bookId: string;
+  fileName: string;
+  title: string;
+}
+
+export interface InspectEpubContentItemResult {
+  bookId: string;
+  fileName: string;
+  title: string;
+  ok: boolean;
+  data?: EpubInternalsResult;
+  error?: string;
+}
+
+export interface InspectEpubContentResult {
+  status: 'ok' | 'needs_permission' | 'error';
+  mode: EpubInternalReadMode;
+  permission: LocalLibraryPermission;
+  reason?: string;
+  requestedBooks: InspectEpubContentTarget[];
+  results: InspectEpubContentItemResult[];
+  note?: string;
 }
 
 export interface CatalogSourceItem {
@@ -779,7 +847,8 @@ export interface AiPendingConfirmation {
     | 'discard_duplicates'
     | 'analyze_series_cleanup'
     | 'prepare_nas_export'
-    | 'preview_workbench_cleanup';
+    | 'preview_workbench_cleanup'
+    | 'inspect_epub_content';
   title: string;
   summary: string;
   details: string[];
@@ -791,6 +860,10 @@ export interface AiPendingConfirmation {
     strategy?: 'keep_best_quality';
     cleanupPlan?: SeriesCleanupPlan;
     workbenchCleanupPlan?: WorkbenchCleanupPlan;
+    inspectMode?: EpubInternalReadMode;
+    inspectReason?: string;
+    inspectFiles?: InspectEpubContentTarget[];
+    permissionScope?: 'epub_internal_read';
   };
   executionResult?: SeriesCleanupExecuteResult;
   workbenchExecutionResult?: ClearCompletedWorkbenchResult;
@@ -844,6 +917,7 @@ export interface AiChatRequest {
   message: string;
   sessionId?: string;
   oneTimeLibraryApproval?: boolean;
+  oneTimeEpubInternalReadApproval?: boolean;
   hasPendingWorkbenchCleanup?: boolean;
   books: EpubBook[];
   draftsById: Record<string, BookDraft>;
@@ -965,7 +1039,16 @@ export interface EpubPrepApi {
   saveLocalLibraryAccess: (partial: {
     libraryPath?: string;
     permission?: LocalLibraryPermission;
+    epubInternalReadPermission?: LocalLibraryPermission;
   }) => Promise<LocalLibraryAccessConfig>;
+  getEpubInternalReadPermission: () => Promise<LocalLibraryPermission>;
+  saveEpubInternalReadPermission: (
+    permission: LocalLibraryPermission
+  ) => Promise<LocalLibraryAccessConfig>;
+  readEpubInternals: (
+    filePath: string,
+    mode: EpubInternalReadMode
+  ) => Promise<EpubInternalsResult>;
   pickLocalLibraryTarget: (mode?: 'directory' | 'sqlite') => Promise<LocalLibraryAccessConfig | null>;
   revokeLocalLibraryAccess: () => Promise<LocalLibraryAccessConfig>;
   openExternalHttpsUrl: (url: string) => Promise<{ ok: boolean; error?: string }>;
