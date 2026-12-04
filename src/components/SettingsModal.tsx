@@ -220,14 +220,6 @@ export function SettingsModal({
     setSourceDrafts(map);
   }, [searchSources]);
 
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose]);
-
   const renamePreview = useMemo(
     () =>
       formatRenamePreview(renameTemplate || '{author} - {series_part}{title}.epub', {
@@ -481,12 +473,8 @@ export function SettingsModal({
       role="dialog"
       aria-modal="true"
       aria-labelledby="settings-modal-title"
-      onClick={onClose}
     >
-      <div
-        className="book-paper flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-[#D4CBB9] dark:border-[#3A342C]"
-        onClick={(e) => e.stopPropagation()}
-      >
+      <div className="book-paper flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-[#D4CBB9] dark:border-[#3A342C]">
         {/* Header */}
         <div className="flex items-center justify-between gap-4 border-b border-[#DDD4C5] px-6 py-4 dark:border-[#332D27]">
           <div>
@@ -504,6 +492,7 @@ export function SettingsModal({
             type="button"
             onClick={onClose}
             aria-label="Cerrar configuración"
+            title="Cerrar configuración"
             className="rounded-lg p-1.5 text-[#6B6155] transition-colors hover:bg-[#ECE4D5] hover:text-[#1E1B18] dark:text-[#A39A8C] dark:hover:bg-[#322D27] dark:hover:text-[#F0EBE1]"
           >
             <X className="h-5 w-5" />
@@ -1972,13 +1961,6 @@ export function SettingsModal({
             )}
           </div>
           <div className="flex items-center gap-2.5 shrink-0">
-            <button
-              type="button"
-              onClick={onClose}
-              className="rounded-lg border border-[#CFC5B4] bg-[#F6F1E7] px-4 py-2 text-xs font-medium text-[#2E2924] transition-colors hover:bg-[#ECE4D5] dark:border-[#3E372F] dark:bg-[#27231E] dark:text-[#E5DFD3] dark:hover:bg-[#322D27]"
-            >
-              Cerrar
-            </button>
             {activeTab === 'paths' && (
               <button
                 type="button"

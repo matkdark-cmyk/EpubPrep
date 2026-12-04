@@ -175,24 +175,83 @@ function registerGlobalErrorHandlers(): void {
   });
 }
 
+let hasCheckedLegacyUserData = false;
+
+/**
+ * Ensures saved credentials, SQLite settings, and local configs survive updates even if
+ * an earlier version or dev/portable build wrote into a sibling folder name ("epub-prep" vs "EpubPrep").
+ * Copies only missing files; never overwrites newer user data.
+ */
+function migrateLegacyUserDataIfNeeded(currentUserDataDir: string): void {
+  if (hasCheckedLegacyUserData) return;
+  hasCheckedLegacyUserData = true;
+  try {
+    const parentDir = path.dirname(currentUserDataDir);
+    const currentBase = path.basename(currentUserDataDir).toLowerCase();
+    const siblingCandidates = ['EpubPrep', 'epub-prep', 'epubprep'].filter(
+      (name) => name.toLowerCase() !== currentBase
+    );
+    const filesToPreserve = [
+      'ai-config.json',
+      'ai-config.backup.json',
+      '.ai-keystore.bin',
+      '.ai-keystore.bin.bak',
+      'epub-prep.sqlite',
+      'local-library-access.json',
+      'duplicates-quarantine-config.json',
+      'mascot-config.json',
+      'collection-registry.json',
+    ];
+
+    fsSync.mkdirSync(currentUserDataDir, { recursive: true });
+    for (const sibling of siblingCandidates) {
+      const legacyDir = path.join(parentDir, sibling);
+      if (!fsSync.existsSync(legacyDir)) continue;
+      for (const fileName of filesToPreserve) {
+        const src = path.join(legacyDir, fileName);
+        const dest = path.join(currentUserDataDir, fileName);
+        if (fsSync.existsSync(src) && !fsSync.existsSync(dest)) {
+          try {
+            fsSync.copyFileSync(src, dest);
+          } catch {
+            // Ignore individual migration copy errors
+          }
+        }
+      }
+    }
+  } catch {
+    // Ignore filesystem errors during best-effort legacy migration
+  }
+}
+
 function getDb(): EpubPrepDatabase {
   if (!db) {
+    const userDataDir = app.getPath('userData');
+    migrateLegacyUserDataIfNeeded(userDataDir);
     let defaultDownloadsDir = '';
     try {
       defaultDownloadsDir = app.getPath('downloads');
     } catch {
       defaultDownloadsDir = '';
     }
-    db = createUserDataDatabase(app.getPath('userData'), defaultDownloadsDir);
+    db = createUserDataDatabase(userDataDir, defaultDownloadsDir);
   }
   return db;
 }
 
 function getAiSecretStore(): AiSecretStore {
   if (!aiSecretStore) {
+    const userDataDir = app.getPath('userData');
+    migrateLegacyUserDataIfNeeded(userDataDir);
     aiSecretStore = new AiSecretStore({
-      userDataDir: app.getPath('userData'),
+      userDataDir,
       safeStorage,
+      backupStorage: {
+        readConfig: () => getDb().getRawSetting('ai_config_encrypted_backup'),
+        writeConfig: (rawJson) => getDb().setRawSetting('ai_config_encrypted_backup', rawJson),
+        readKeystore: () => getDb().getRawSetting('ai_keystore_backup'),
+        writeKeystore: (keyBase64) => getDb().setRawSetting('ai_keystore_backup', keyBase64),
+      },
     });
   }
   return aiSecretStore;
@@ -1425,6 +1484,9 @@ if (!hasSingleInstanceLock) {
   app.whenReady().then(async () => {
     await cleanupOrphanedTempFiles(undefined, 60 * 60 * 1000);
     getDb();
+    // Eagerly touch AI secret store on boot so legacy safeStorage-only records auto-upgrade
+    // with a resilient AES-256-GCM fallback copy before the next app update.
+    getAiSecretStore().getSettingsView();
     updater = createAutoUpdaterController({
       getMainWindow: () => mainWindow,
       onBeforeQuitForUpdate: () => finalizeResources(),

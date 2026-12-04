@@ -6,6 +6,7 @@ import type {
   CanonicalAlias,
   CollectionModification,
   CollectionRecord,
+  CollectionViewMode,
   SearchSourceCategory,
   SearchSourceConfig,
   SearchSourceEngine,
@@ -383,6 +384,7 @@ export class EpubPrepDatabase {
       watch_downloads_enabled: 'true',
       watch_downloads_dir: this.defaultDownloadsDir,
       auto_normalize_detected: 'true',
+      collection_view_mode: 'rows',
     };
 
     const stmt = this.db.prepare(
@@ -426,6 +428,9 @@ export class EpubPrepDatabase {
     const watchDownloadsEnabled = map.get('watch_downloads_enabled') !== 'false';
     const watchDownloadsDir = map.get('watch_downloads_dir') ?? this.defaultDownloadsDir;
     const autoNormalizeDetected = map.get('auto_normalize_detected') !== 'false';
+    const rawCollectionView = map.get('collection_view_mode');
+    const collectionViewMode: CollectionViewMode =
+      rawCollectionView === 'grid' || rawCollectionView === 'compact' ? rawCollectionView : 'rows';
 
     return {
       nasIngestPath: map.get('nas_ingest_path') ?? DEFAULT_NAS_INGEST_PATH,
@@ -437,6 +442,7 @@ export class EpubPrepDatabase {
       watchDownloadsEnabled,
       watchDownloadsDir,
       autoNormalizeDetected,
+      collectionViewMode,
     };
   }
 
@@ -471,6 +477,13 @@ export class EpubPrepDatabase {
     if (typeof partial.autoNormalizeDetected === 'boolean') {
       updates.push(['auto_normalize_detected', partial.autoNormalizeDetected ? 'true' : 'false']);
     }
+    if (
+      partial.collectionViewMode === 'rows' ||
+      partial.collectionViewMode === 'grid' ||
+      partial.collectionViewMode === 'compact'
+    ) {
+      updates.push(['collection_view_mode', partial.collectionViewMode]);
+    }
 
     if (updates.length > 0) {
       const stmt = this.db.prepare(
@@ -487,6 +500,24 @@ export class EpubPrepDatabase {
     }
 
     return this.getSettings();
+  }
+
+  public getRawSetting(key: string): string | null {
+    const row = this.db
+      .prepare(`SELECT value FROM settings WHERE key = ?`)
+      .get(key) as { value: string } | undefined;
+    return row ? row.value : null;
+  }
+
+  public setRawSetting(key: string, value: string): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO settings (key, value, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+      )
+      .run(key, value, now);
   }
 
   private mapAliasRow(row: AliasRow): CanonicalAlias {
@@ -868,6 +899,11 @@ export class EpubPrepDatabase {
   }
 
   public close(): void {
+    try {
+      this.db.pragma('wal_checkpoint(TRUNCATE)');
+    } catch {
+      // Ignore checkpoint errors for in-memory or already closing DBs
+    }
     this.db.close();
   }
 }

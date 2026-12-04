@@ -2,6 +2,7 @@ export type SeriesStandard = 'epub2' | 'epub3' | 'both' | null;
 
 export type TransferMode = 'copy' | 'move';
 export type ThemePreference = 'light' | 'dark';
+export type CollectionViewMode = 'rows' | 'grid' | 'compact';
 
 export interface EpubCover {
   dataUrl: string;
@@ -57,6 +58,7 @@ export interface AppSettings {
   watchDownloadsEnabled: boolean;
   watchDownloadsDir: string;
   autoNormalizeDetected: boolean;
+  collectionViewMode?: CollectionViewMode;
 }
 
 export interface CollectionModification {

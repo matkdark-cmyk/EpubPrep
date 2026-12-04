@@ -98,6 +98,7 @@ const DEFAULT_BROWSER_SETTINGS: AppSettings = {
   watchDownloadsEnabled: true,
   watchDownloadsDir: '',
   autoNormalizeDetected: true,
+  collectionViewMode: 'rows',
 };
 
 const DEFAULT_BROWSER_SEARCH_SOURCES: SearchSourceConfig[] = [
@@ -2223,6 +2224,10 @@ export default function App() {
         {activeTab === 'collection' ? (
           <CollectionView
             records={collectionRecords}
+            viewMode={settings.collectionViewMode ?? 'rows'}
+            onChangeViewMode={(nextMode) => {
+              void handleSaveSettings({ collectionViewMode: nextMode });
+            }}
             onDeleteEntry={handleDeleteCollectionEntry}
             onGoToEditor={() => setActiveTab('editor')}
           />
