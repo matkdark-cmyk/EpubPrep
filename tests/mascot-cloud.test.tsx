@@ -5,10 +5,12 @@ import path from 'node:path';
 import test from 'node:test';
 import { act, useState } from 'react';
 import { Window } from 'happy-dom';
+import { parseChatToolFallback } from '../electron/ai/chatService.ts';
 import { MascotAssetStore } from '../electron/ai/mascotStore.ts';
 import { AssistantCloud, LIBRARIAN_QUICK_QUESTIONS } from '../src/components/AssistantCloud.tsx';
 import { AssistantMascot } from '../src/components/AssistantMascot.tsx';
 import { useAssistant } from '../src/hooks/useAssistant.ts';
+import { sanitizeAssistantReply } from '../src/lib/assistantSanitizer.ts';
 import {
   DEFAULT_MASCOT_ASSETS,
   MASCOT_STATE_CATALOG,
@@ -916,5 +918,93 @@ test('Prompt 8B: WorkbenchCleanupConfirmationCard renders books leaving vs stayi
     await dom.cleanup();
   }
 });
+
+test('oculta comandos internos, bloques tool_calls y pills duplicadas de acción en el chat de Nova', async () => {
+  // 1. Direct sanitizer checks
+  const rawWithCommands = [
+    '<think>Debo actualizar los 6 libros usando update_books_metadata</think>',
+    'Ejecutando `update_books_metadata` para los 6 libros...',
+    '```json',
+    '{"tool_calls":[{"name":"update_books_metadata","arguments":{"updates":[]}}]}',
+    '```',
+    '<tool_call>{"name":"auto_optimize_books","arguments":{"scope":"all"}}</tool_call>',
+    'Listo, ya actualicé los títulos y la serie de los 6 libros.',
+  ].join('\n');
+
+  const cleaned = sanitizeAssistantReply(rawWithCommands);
+  assert.equal(cleaned, 'Listo, ya actualicé los títulos y la serie de los 6 libros.');
+  assert.ok(!cleaned.includes('update_books_metadata'));
+  assert.ok(!cleaned.includes('tool_calls'));
+  assert.ok(!cleaned.includes('<think>'));
+
+  // 2. Fallback parser extracts embedded <tool_call> without leaking JSON into text
+  const parsed = parseChatToolFallback(
+    'Voy a revisar tus libros.\n<tool_call>{"name":"update_books_metadata","arguments":{"updates":[]}}</tool_call>'
+  );
+  assert.ok(parsed);
+  assert.equal(parsed.toolCalls.length, 1);
+  assert.equal(parsed.toolCalls[0].name, 'update_books_metadata');
+  assert.equal(parsed.text, 'Voy a revisar tus libros.');
+
+  // 3. UI check: AssistantCloud does not render duplicate action pills below bubble & strips leaked commands
+  const dom = await setupDom();
+  try {
+    await act(async () => {
+      dom.root.render(
+        <AssistantCloud
+          isOpen
+          mode="librarian"
+          mascotState="sorting_books"
+          mascotVisible
+          mascotSize="medium"
+          aiSettings={BASE_AI_SETTINGS}
+          isConfigured
+          messages={[
+            {
+              id: 'msg-clean-1',
+              role: 'assistant',
+              mode: 'librarian',
+              content:
+                'Listo, actualicé los metadatos.\n`update_books_metadata({"updates":[]})`\n(reversibles con «Revertir»).',
+              timestamp: new Date().toISOString(),
+              actions: [
+                {
+                  toolName: 'update_books_metadata',
+                  summary: 'Metadatos actualizados en 6 libros (reversibles con «Revertir»).',
+                },
+              ],
+            },
+          ]}
+          isThinking={false}
+          lastError={null}
+          proactiveSuggestions={[]}
+          onSendMessage={() => {}}
+          onRunAutoOptimize={() => {}}
+          onConfirmAction={() => {}}
+          onCancelAction={() => {}}
+          onDismissError={() => {}}
+          onResetChat={() => {}}
+          onOpenAiSettings={() => {}}
+          onClose={() => {}}
+        />
+      );
+    });
+
+    const novaBubble = dom.document.querySelector('[data-testid="assistant-msg-nova"]');
+    assert.ok(novaBubble);
+    assert.ok(novaBubble.textContent?.includes('Listo, actualicé los metadatos.'));
+    assert.ok(
+      !novaBubble.textContent?.includes('update_books_metadata'),
+      'No deben aparecer nombres de comandos internos dentro del chat'
+    );
+    assert.ok(
+      !dom.container.textContent?.includes('Metadatos actualizados en 6 libros'),
+      'No debe mostrarse la barra/pill duplicada de comandos ejecutados debajo de la burbuja'
+    );
+  } finally {
+    await dom.cleanup();
+  }
+});
+
 
 

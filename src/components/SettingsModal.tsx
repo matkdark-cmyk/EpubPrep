@@ -2,12 +2,14 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   Bot,
+  Check,
   CheckCircle2,
   Database,
   FolderOpen,
   KeyRound,
   Loader2,
   Lock,
+  Pencil,
   Plus,
   RotateCcw,
   Save,
@@ -174,6 +176,10 @@ export function SettingsModal({
   const [newVariant, setNewVariant] = useState('');
   const [newCanonical, setNewCanonical] = useState('');
   const [aliasError, setAliasError] = useState<string | null>(null);
+  const [editingAliasId, setEditingAliasId] = useState<number | null>(null);
+  const [editingAliasVariant, setEditingAliasVariant] = useState('');
+  const [editingAliasCanonical, setEditingAliasCanonical] = useState('');
+  const [isSavingAlias, setIsSavingAlias] = useState(false);
 
   // Editable drafts for search sources + add custom source form
   const [sourceDrafts, setSourceDrafts] = useState<Record<string, SearchSourceConfig>>({});
@@ -321,6 +327,55 @@ export function SettingsModal({
       setAliasError(error instanceof Error ? error.message : 'No se pudo guardar el alias.');
     }
   }, [dictTab, newCanonical, newVariant, onUpsertAuthorAlias, onUpsertSeriesAlias]);
+
+  const handleStartEditAlias = useCallback((alias: CanonicalAlias) => {
+    setAliasError(null);
+    setEditingAliasId(alias.id);
+    setEditingAliasVariant(alias.variant);
+    setEditingAliasCanonical(alias.canonical);
+  }, []);
+
+  const handleSaveEditAlias = useCallback(
+    async (alias: CanonicalAlias) => {
+      setAliasError(null);
+      const v = editingAliasVariant.trim();
+      const c = editingAliasCanonical.trim();
+      if (!v || !c) {
+        setAliasError('Completa tanto la variante como el nombre canónico.');
+        return;
+      }
+      setIsSavingAlias(true);
+      try {
+        if (dictTab === 'authors') {
+          await onUpsertAuthorAlias(v, c);
+          if (v.toLowerCase() !== alias.variant.trim().toLowerCase()) {
+            await onDeleteAuthorAlias(alias.id);
+          }
+        } else {
+          await onUpsertSeriesAlias(v, c);
+          if (v.toLowerCase() !== alias.variant.trim().toLowerCase()) {
+            await onDeleteSeriesAlias(alias.id);
+          }
+        }
+        setEditingAliasId(null);
+        setEditingAliasVariant('');
+        setEditingAliasCanonical('');
+      } catch (error) {
+        setAliasError(error instanceof Error ? error.message : 'No se pudo actualizar el alias.');
+      } finally {
+        setIsSavingAlias(false);
+      }
+    },
+    [
+      dictTab,
+      editingAliasCanonical,
+      editingAliasVariant,
+      onDeleteAuthorAlias,
+      onDeleteSeriesAlias,
+      onUpsertAuthorAlias,
+      onUpsertSeriesAlias,
+    ]
+  );
 
   const activeAliases = dictTab === 'authors' ? canonicalAuthors : canonicalSeries;
 
@@ -1005,6 +1060,7 @@ export function SettingsModal({
                     onClick={() => {
                       setDictTab('authors');
                       setAliasError(null);
+                      setEditingAliasId(null);
                     }}
                     className={`rounded-md px-3 py-1 text-xs font-medium transition-colors tabular-nums ${
                       dictTab === 'authors'
@@ -1019,6 +1075,7 @@ export function SettingsModal({
                     onClick={() => {
                       setDictTab('series');
                       setAliasError(null);
+                      setEditingAliasId(null);
                     }}
                     className={`rounded-md px-3 py-1 text-xs font-medium transition-colors tabular-nums ${
                       dictTab === 'series'
@@ -1081,35 +1138,115 @@ export function SettingsModal({
                       <tr className="border-b border-[#DDD4C5] bg-[#F2ECE0]/80 text-[#6B6155] dark:border-[#332D27] dark:bg-[#25211D]/80 dark:text-[#A59C8E]">
                         <th className="px-3.5 py-2.5 font-medium">Variante detectada</th>
                         <th className="px-3.5 py-2.5 font-medium">Nombre canónico</th>
-                        <th className="w-16 px-3.5 py-2.5 text-right font-medium">Acción</th>
+                        <th className="w-24 px-3.5 py-2.5 text-right font-medium">Acción</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#E7DFD2] dark:divide-[#2C2722]">
-                      {activeAliases.map((alias) => (
-                        <tr key={alias.id}>
-                          <td className="px-3.5 py-2.5 text-[#5C5347] dark:text-[#BEB5A7]">
-                            {alias.variant}
-                          </td>
-                          <td className="px-3.5 py-2.5 font-medium text-[#1E1B18] dark:text-[#F0EBE1]">
-                            {alias.canonical}
-                          </td>
-                          <td className="px-3.5 py-2.5 text-right">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                void (dictTab === 'authors'
-                                  ? onDeleteAuthorAlias(alias.id)
-                                  : onDeleteSeriesAlias(alias.id))
-                              }
-                              title="Eliminar alias"
-                              aria-label={`Eliminar alias ${alias.variant}`}
-                              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[#8E8375] transition-colors hover:bg-red-900/10 hover:text-[#8E2A2A] dark:text-[#857B6E] dark:hover:bg-red-950/50 dark:hover:text-red-400"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
+                      {activeAliases.map((alias) => {
+                        const isEditingRow = editingAliasId === alias.id;
+                        return (
+                          <tr key={alias.id}>
+                            <td className="px-3.5 py-2.5 text-[#5C5347] dark:text-[#BEB5A7]">
+                              {isEditingRow ? (
+                                <input
+                                  type="text"
+                                  value={editingAliasVariant}
+                                  onChange={(e) => setEditingAliasVariant(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      void handleSaveEditAlias(alias);
+                                    } else if (e.key === 'Escape') {
+                                      e.preventDefault();
+                                      setEditingAliasId(null);
+                                    }
+                                  }}
+                                  aria-label={`Editar variante ${alias.variant}`}
+                                  className="book-paper w-full rounded border border-[#1F4E43] px-2 py-1 text-xs text-[#1E1B18] focus:outline-none dark:border-[#5AB39C] dark:text-[#EDE8DF]"
+                                />
+                              ) : (
+                                alias.variant
+                              )}
+                            </td>
+                            <td className="px-3.5 py-2.5 font-medium text-[#1E1B18] dark:text-[#F0EBE1]">
+                              {isEditingRow ? (
+                                <input
+                                  type="text"
+                                  value={editingAliasCanonical}
+                                  onChange={(e) => setEditingAliasCanonical(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      void handleSaveEditAlias(alias);
+                                    } else if (e.key === 'Escape') {
+                                      e.preventDefault();
+                                      setEditingAliasId(null);
+                                    }
+                                  }}
+                                  aria-label={`Editar nombre canónico ${alias.canonical}`}
+                                  autoFocus
+                                  className="book-paper w-full rounded border border-[#1F4E43] px-2 py-1 text-xs font-medium text-[#1E1B18] focus:outline-none dark:border-[#5AB39C] dark:text-[#F0EBE1]"
+                                />
+                              ) : (
+                                alias.canonical
+                              )}
+                            </td>
+                            <td className="px-3.5 py-2.5 text-right">
+                              <div className="inline-flex items-center justify-end gap-1">
+                                {isEditingRow ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      disabled={isSavingAlias}
+                                      onClick={() => void handleSaveEditAlias(alias)}
+                                      title="Guardar cambios"
+                                      aria-label={`Guardar alias ${alias.variant}`}
+                                      className="inline-flex h-7 w-7 items-center justify-center rounded-md bg-[#1F4E43] text-[#FAF7F0] transition-colors hover:bg-[#173D34] disabled:opacity-50 dark:bg-[#2A6859] dark:hover:bg-[#337B6A]"
+                                    >
+                                      <Check className="h-3.5 w-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={isSavingAlias}
+                                      onClick={() => setEditingAliasId(null)}
+                                      title="Cancelar edición"
+                                      aria-label="Cancelar edición de alias"
+                                      className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[#8E8375] transition-colors hover:bg-[#ECE4D5] hover:text-[#1E1B18] dark:text-[#857B6E] dark:hover:bg-[#322D27] dark:hover:text-[#F0EBE1]"
+                                    >
+                                      <X className="h-3.5 w-3.5" />
+                                    </button>
+                                  </>
+                                ) : (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleStartEditAlias(alias)}
+                                      title="Editar alias manualmente"
+                                      aria-label={`Editar alias ${alias.variant}`}
+                                      className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[#6B6155] transition-colors hover:bg-[#ECE4D5] hover:text-[#1F4E43] dark:text-[#A09688] dark:hover:bg-[#322D27] dark:hover:text-[#6EC5AD]"
+                                    >
+                                      <Pencil className="h-3.5 w-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        void (dictTab === 'authors'
+                                          ? onDeleteAuthorAlias(alias.id)
+                                          : onDeleteSeriesAlias(alias.id))
+                                      }
+                                      title="Eliminar alias"
+                                      aria-label={`Eliminar alias ${alias.variant}`}
+                                      className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[#8E8375] transition-colors hover:bg-red-900/10 hover:text-[#8E2A2A] dark:text-[#857B6E] dark:hover:bg-red-950/50 dark:hover:text-red-400"
+                                    >
+                                      <Trash2 className="h-3.5 w-3.5" />
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>

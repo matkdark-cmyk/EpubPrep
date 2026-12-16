@@ -1314,9 +1314,7 @@ export default function App() {
   const handleApplyBulk = useCallback(
     async (payload: { author: string; series: string; saveCanonical: boolean }) => {
       const selectedBooks = books.filter((b) => selectedIds.has(b.id));
-      const unifiedSeries = payload.series.trim()
-        ? normalizeSeriesCapitalization(payload.series.trim())
-        : '';
+      const unifiedSeries = payload.series.trim();
 
       setDraftsById((prev) =>
         applyBulkAuthorAndSeries(prev, selectedIds, {
@@ -1386,8 +1384,16 @@ export default function App() {
   );
 
   const handleUnifyBlockSeries = useCallback(
-    (blockIds: string[], unifiedSeriesName: string) => {
-      const cleanUnified = normalizeSeriesCapitalization(unifiedSeriesName);
+    (
+      blockIds: string[],
+      unifiedSeriesName: string,
+      options?: { preserveExactCasing?: boolean }
+    ) => {
+      const trimmed = unifiedSeriesName.trim();
+      if (!trimmed) return;
+      const cleanUnified = options?.preserveExactCasing
+        ? trimmed
+        : normalizeSeriesCapitalization(trimmed);
       setDraftsById((prev) => unifyBlockSeriesName(prev, blockIds, cleanUnified));
     },
     []

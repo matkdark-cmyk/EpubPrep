@@ -17,11 +17,13 @@ import {
   ImageOff,
   ListOrdered,
   Loader2,
+  Pencil,
   RotateCcw,
   ShieldCheck,
   Sparkles,
   Trash2,
   Wand2,
+  X,
 } from 'lucide-react';
 import {
   countModifiedFields,
@@ -71,7 +73,11 @@ interface BookTableProps {
     orderedIds: string[],
     options: { startAt?: number; customIndices?: string[] }
   ) => void;
-  onUnifyBlockSeries: (blockIds: string[], unifiedSeriesName: string) => void;
+  onUnifyBlockSeries: (
+    blockIds: string[],
+    unifiedSeriesName: string,
+    options?: { preserveExactCasing?: boolean }
+  ) => void;
   onOpenMissingBooks: (block: BookBlock) => void;
   onAutoOptimizeBlock: (seriesName: string) => void;
   onClearSelection: () => void;
@@ -207,6 +213,7 @@ function InlineDiffHint({
   proposal,
   field,
   onAccept,
+  onApplyCustom,
   onRevert,
 }: {
   book: EpubBook;
@@ -214,33 +221,117 @@ function InlineDiffHint({
   proposal?: BookNormalizationProposal;
   field: ProposalFieldName;
   onAccept: (suggestion: FieldSuggestion) => void;
+  onApplyCustom: (value: string) => void;
   onRevert: () => void;
 }) {
   const suggestion = getActiveSuggestionForField(draft, proposal, field);
   const modified = isFieldModified(book, draft, field);
+  const [isEditingSuggestion, setIsEditingSuggestion] = useState(false);
+  const [editedValue, setEditedValue] = useState('');
+
+  useEffect(() => {
+    setIsEditingSuggestion(false);
+    setEditedValue('');
+  }, [suggestion?.proposedValue]);
 
   if (!suggestion && !modified) return null;
+
+  const listId =
+    field === 'series'
+      ? 'epubprep-canonical-series'
+      : field === 'author'
+        ? 'epubprep-canonical-authors'
+        : undefined;
+
+  const handleStartEdit = () => {
+    if (!suggestion) return;
+    setEditedValue(suggestion.proposedValue);
+    setIsEditingSuggestion(true);
+  };
+
+  const handleCommitEdit = () => {
+    const trimmed = editedValue.trim();
+    if (!trimmed) {
+      setIsEditingSuggestion(false);
+      return;
+    }
+    onApplyCustom(trimmed);
+    setIsEditingSuggestion(false);
+  };
 
   return (
     <div className="mt-1 flex items-center justify-between gap-2 text-[11px] leading-tight">
       {suggestion ? (
-        <>
-          <span
-            className="truncate text-[#1F4E43] dark:text-[#6EC5AD]"
-            title={`${SOURCE_LABELS[suggestion.source]}: ${suggestion.proposedValue}`}
-          >
-            → {suggestion.proposedValue}
-          </span>
-          <button
-            type="button"
-            onClick={() => onAccept(suggestion)}
-            title={`Aceptar propuesta (${SOURCE_LABELS[suggestion.source]})`}
-            className="inline-flex shrink-0 items-center gap-0.5 font-medium text-[#1F4E43] hover:underline dark:text-[#6EC5AD]"
-          >
-            <Check className="h-3 w-3" />
-            Aceptar
-          </button>
-        </>
+        isEditingSuggestion ? (
+          <div className="flex w-full items-center gap-1">
+            <input
+              type="text"
+              list={listId}
+              value={editedValue}
+              onChange={(e) => setEditedValue(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  handleCommitEdit();
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setIsEditingSuggestion(false);
+                }
+              }}
+              aria-label={`Editar nombre sugerido de ${FIELD_LABELS[field]}`}
+              autoFocus
+              className="book-paper min-w-0 flex-1 rounded border border-[#1F4E43] px-1.5 py-0.5 text-[11px] text-[#1E1B18] focus:outline-none dark:border-[#5AB39C] dark:text-[#F0EBE1]"
+            />
+            <button
+              type="button"
+              onClick={handleCommitEdit}
+              title="Aplicar nombre editado"
+              aria-label={`Aplicar ${FIELD_LABELS[field]} editado`}
+              className="inline-flex shrink-0 items-center justify-center rounded bg-[#1F4E43] p-1 text-[#FAF7F0] hover:bg-[#173D34] dark:bg-[#2A6859] dark:hover:bg-[#337B6A]"
+            >
+              <Check className="h-3 w-3" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setIsEditingSuggestion(false)}
+              title="Cancelar edición"
+              aria-label="Cancelar edición de sugerencia"
+              className="inline-flex shrink-0 items-center justify-center rounded border border-[#CFC5B4] p-1 text-[#6B6155] hover:bg-[#ECE4D5] dark:border-[#3E372F] dark:text-[#A09688] dark:hover:bg-[#322D27]"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+        ) : (
+          <>
+            <span
+              className="truncate text-[#1F4E43] dark:text-[#6EC5AD]"
+              title={`${SOURCE_LABELS[suggestion.source]}: ${suggestion.proposedValue}`}
+            >
+              → {suggestion.proposedValue}
+            </span>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={handleStartEdit}
+                title={`Editar nombre sugerido (${SOURCE_LABELS[suggestion.source]})`}
+                aria-label={`Editar sugerencia de ${FIELD_LABELS[field]}`}
+                className="inline-flex items-center gap-0.5 text-[#5C5347] hover:text-[#1E1B18] hover:underline dark:text-[#B5ACA0] dark:hover:text-[#F0EBE1]"
+              >
+                <Pencil className="h-2.5 w-2.5" />
+                Editar
+              </button>
+              <button
+                type="button"
+                onClick={() => onAccept(suggestion)}
+                title={`Aceptar propuesta (${SOURCE_LABELS[suggestion.source]})`}
+                className="inline-flex items-center gap-0.5 font-medium text-[#1F4E43] hover:underline dark:text-[#6EC5AD]"
+              >
+                <Check className="h-3 w-3" />
+                Aceptar
+              </button>
+            </div>
+          </>
+        )
       ) : (
         <>
           <span className="text-[#8F6526] dark:text-[#DFB26B]">Editado</span>
@@ -256,6 +347,70 @@ function InlineDiffHint({
         </>
       )}
     </div>
+  );
+}
+
+function SeriesCellInput({
+  value,
+  grouped,
+  className,
+  onCommit,
+}: {
+  value: string;
+  grouped: boolean;
+  className: string;
+  onCommit: (nextValue: string) => void;
+}) {
+  const [localValue, setLocalValue] = useState(value);
+
+  useEffect(() => {
+    setLocalValue(value);
+  }, [value]);
+
+  const commitIfChanged = (candidate: string) => {
+    if (candidate !== value) {
+      onCommit(candidate);
+    }
+  };
+
+  return (
+    <input
+      type="text"
+      list="epubprep-canonical-series"
+      value={grouped ? localValue : value}
+      onChange={(e) => {
+        const nextVal = e.target.value;
+        setLocalValue(nextVal);
+        if (!grouped) {
+          onCommit(nextVal);
+        }
+      }}
+      onBlur={() => {
+        if (grouped) {
+          commitIfChanged(localValue);
+        }
+      }}
+      onKeyDown={(e) => {
+        if (!grouped) return;
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          commitIfChanged(localValue);
+          e.currentTarget.blur();
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          setLocalValue(value);
+          e.currentTarget.blur();
+        }
+      }}
+      placeholder="—"
+      aria-label="Serie"
+      title={
+        grouped
+          ? 'Escribe o elige una serie sugerida (pulsa Enter o sal del campo para aplicar)'
+          : 'Escribe o elige una serie sugerida'
+      }
+      className={className}
+    />
   );
 }
 
@@ -306,6 +461,8 @@ export function BookTable({
   const [dragOverBookId, setDragOverBookId] = useState<string | null>(null);
   const [renumberOpenBlockId, setRenumberOpenBlockId] = useState<string | null>(null);
   const [customSequenceByBlock, setCustomSequenceByBlock] = useState<Record<string, string>>({});
+  const [editingBlockSeriesId, setEditingBlockSeriesId] = useState<string | null>(null);
+  const [editingBlockSeriesValue, setEditingBlockSeriesValue] = useState('');
 
   const selectAllRef = useRef<HTMLInputElement | null>(null);
 
@@ -586,10 +743,82 @@ export function BookTable({
                 <div className="border-b border-[#DDD4C5] bg-[#EFE8DA]/90 px-4 py-3 dark:border-[#332D27] dark:bg-[#231F1B]/90">
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div className="min-w-0 space-y-1">
-                      <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
-                        <h2 className="font-display text-base font-semibold text-[#1E1B18] dark:text-[#F2EDE4]">
-                          {block.title}
-                        </h2>
+                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                        {block.kind === 'saga' && editingBlockSeriesId === block.id ? (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <input
+                              type="text"
+                              list="epubprep-canonical-series"
+                              value={editingBlockSeriesValue}
+                              onChange={(e) => setEditingBlockSeriesValue(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  const trimmed = editingBlockSeriesValue.trim();
+                                  if (trimmed) {
+                                    onUnifyBlockSeries(blockIds, trimmed, {
+                                      preserveExactCasing: true,
+                                    });
+                                  }
+                                  setEditingBlockSeriesId(null);
+                                } else if (e.key === 'Escape') {
+                                  e.preventDefault();
+                                  setEditingBlockSeriesId(null);
+                                }
+                              }}
+                              aria-label={`Editar nombre de la serie ${block.title}`}
+                              placeholder="Nombre manual de la serie"
+                              autoFocus
+                              className="book-paper w-64 rounded-md border border-[#1F4E43] px-2.5 py-1 text-sm font-medium text-[#1E1B18] focus:outline-none dark:border-[#5AB39C] dark:text-[#F2EDE4]"
+                            />
+                            <button
+                              type="button"
+                              disabled={!editingBlockSeriesValue.trim()}
+                              onClick={() => {
+                                const trimmed = editingBlockSeriesValue.trim();
+                                if (!trimmed) return;
+                                onUnifyBlockSeries(blockIds, trimmed, {
+                                  preserveExactCasing: true,
+                                });
+                                setEditingBlockSeriesId(null);
+                              }}
+                              className="inline-flex items-center gap-1 rounded-md bg-[#1F4E43] px-2.5 py-1 text-xs font-medium text-[#FAF7F0] transition-colors hover:bg-[#173D34] disabled:opacity-45 dark:bg-[#2A6859] dark:hover:bg-[#337B6A]"
+                            >
+                              <Check className="h-3.5 w-3.5" />
+                              Aplicar
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEditingBlockSeriesId(null)}
+                              aria-label="Cancelar edición de nombre de serie"
+                              className="inline-flex items-center gap-1 rounded-md border border-[#CFC5B4] bg-[#F6F1E7] px-2 py-1 text-xs font-medium text-[#5C5347] transition-colors hover:bg-[#ECE4D5] dark:border-[#3E372F] dark:bg-[#27231E] dark:text-[#C4BBB0] dark:hover:bg-[#322D27]"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                              Cancelar
+                            </button>
+                          </div>
+                        ) : (
+                          <>
+                            <h2 className="font-display text-base font-semibold text-[#1E1B18] dark:text-[#F2EDE4]">
+                              {block.title}
+                            </h2>
+                            {block.kind === 'saga' && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingBlockSeriesId(block.id);
+                                  setEditingBlockSeriesValue(block.title);
+                                }}
+                                title="Editar nombre de la serie manualmente para todos los tomos de este bloque"
+                                aria-label={`Editar nombre de la serie ${block.title}`}
+                                className="inline-flex items-center gap-1 rounded-md border border-[#CFC5B4] bg-[#F6F1E7] px-2 py-0.5 text-[11px] font-medium text-[#544B41] transition-colors hover:border-[#1F4E43] hover:text-[#1F4E43] dark:border-[#3E372F] dark:bg-[#27231E] dark:text-[#B8AEA0] dark:hover:border-[#5AB39C] dark:hover:text-[#6EC5AD]"
+                              >
+                                <Pencil className="h-3 w-3" />
+                                Editar nombre
+                              </button>
+                            )}
+                          </>
+                        )}
                         <span className="text-xs text-[#6B6155] dark:text-[#A39A8C] tabular-nums">
                           {block.books.length}{' '}
                           {block.books.length === 1
@@ -1034,6 +1263,7 @@ export function BookTable({
                           proposal={proposal}
                           field="title"
                           onAccept={(s) => onAcceptSuggestion(book.id, s)}
+                          onApplyCustom={(val) => onUpdateField(book.id, 'title', val)}
                           onRevert={() => onRevertField(book.id, 'title')}
                         />
                         {isNormalizing && !proposal && (
@@ -1083,20 +1313,18 @@ export function BookTable({
                           proposal={proposal}
                           field="author"
                           onAccept={(s) => onAcceptSuggestion(book.id, s)}
+                          onApplyCustom={(val) => onUpdateField(book.id, 'author', val)}
                           onRevert={() => onRevertField(book.id, 'author')}
                         />
                       </td>
 
                       {/* Series inline input + autocomplete + diff */}
                       <td className="px-2 py-3 align-top">
-                        <input
-                          type="text"
-                          list="epubprep-canonical-series"
+                        <SeriesCellInput
                           value={draft.series}
-                          onChange={(e) => onUpdateField(book.id, 'series', e.target.value)}
-                          placeholder="—"
-                          aria-label="Serie"
+                          grouped={Boolean(block)}
                           className={`${inputBase} text-[#2B2620] dark:text-[#E6E0D4]`}
+                          onCommit={(nextVal) => onUpdateField(book.id, 'series', nextVal)}
                         />
                         <InlineDiffHint
                           book={book}
@@ -1104,6 +1332,7 @@ export function BookTable({
                           proposal={proposal}
                           field="series"
                           onAccept={(s) => onAcceptSuggestion(book.id, s)}
+                          onApplyCustom={(val) => onUpdateField(book.id, 'series', val)}
                           onRevert={() => onRevertField(book.id, 'series')}
                         />
                       </td>
@@ -1124,6 +1353,7 @@ export function BookTable({
                           proposal={proposal}
                           field="seriesIndex"
                           onAccept={(s) => onAcceptSuggestion(book.id, s)}
+                          onApplyCustom={(val) => onUpdateField(book.id, 'seriesIndex', val)}
                           onRevert={() => onRevertField(book.id, 'seriesIndex')}
                         />
                       </td>
@@ -1144,6 +1374,7 @@ export function BookTable({
                           proposal={proposal}
                           field="language"
                           onAccept={(s) => onAcceptSuggestion(book.id, s)}
+                          onApplyCustom={(val) => onUpdateField(book.id, 'language', val)}
                           onRevert={() => onRevertField(book.id, 'language')}
                         />
                       </td>
@@ -1375,6 +1606,7 @@ export function BookTable({
                                     proposal={proposal}
                                     field={field}
                                     onAccept={(s) => onAcceptSuggestion(book.id, s)}
+                                    onApplyCustom={(val) => onUpdateField(book.id, field, val)}
                                     onRevert={() => onRevertField(book.id, field)}
                                   />
                                 </div>

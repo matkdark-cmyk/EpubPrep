@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { sanitizeAssistantReply } from '../../src/lib/assistantSanitizer.ts';
 import type {
   AiChatRequest,
   AiChatResponse,
@@ -103,79 +104,111 @@ export function parseChatToolFallback(rawText: string): {
 } | null {
   const standard = parseStructuredToolFallback(rawText);
   if (standard && standard.toolCalls.length > 0) {
-    return standard;
+    return {
+      text: sanitizeAssistantReply(standard.text),
+      toolCalls: standard.toolCalls,
+    };
   }
 
   const trimmed = rawText.trim();
-  const fencedMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fencedMatch ? fencedMatch[1].trim() : trimmed;
-  if (!candidate.startsWith('{') || !candidate.endsWith('}')) return null;
+  const candidates: string[] = [];
 
-  try {
-    const parsed = JSON.parse(candidate) as {
-      reply?: unknown;
-      tool_calls?: Array<{ name?: unknown; arguments?: unknown }>;
-      tool?: unknown;
-      name?: unknown;
-      arguments?: unknown;
-    };
+  // Extract <tool_call>...</tool_call> or <function_call>...</function_call> blocks
+  const xmlMatches = trimmed.matchAll(/<(?:tool_call|function_call)\b[^>]*>([\s\S]*?)<\/(?:tool_call|function_call)>/gi);
+  for (const m of xmlMatches) {
+    const inner = m[1]?.trim();
+    if (inner) candidates.push(inner);
+  }
 
-    const parseArgs = (rawArgs: unknown): Record<string, unknown> => {
-      if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
-        return rawArgs as Record<string, unknown>;
-      }
-      if (typeof rawArgs === 'string' && rawArgs.trim().startsWith('{')) {
-        try {
-          const obj = JSON.parse(rawArgs);
-          if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
-            return obj as Record<string, unknown>;
-          }
-        } catch {
-          return {};
+  // Extract fenced ```json ... ``` blocks even when mixed with prose
+  const fencedMatches = trimmed.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi);
+  for (const m of fencedMatches) {
+    const inner = m[1]?.trim();
+    if (inner && inner.startsWith('{') && inner.endsWith('}')) {
+      candidates.push(inner);
+    }
+  }
+
+  // Direct JSON payload
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    candidates.push(trimmed);
+  }
+
+  const parseArgs = (rawArgs: unknown): Record<string, unknown> => {
+    if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+      return rawArgs as Record<string, unknown>;
+    }
+    if (typeof rawArgs === 'string' && rawArgs.trim().startsWith('{')) {
+      try {
+        const obj = JSON.parse(rawArgs);
+        if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+          return obj as Record<string, unknown>;
         }
-      }
-      return {};
-    };
-
-    if (Array.isArray(parsed.tool_calls)) {
-      const toolCalls: UnifiedToolCall[] = parsed.tool_calls
-        .filter((tc) => typeof tc?.name === 'string' && tc.name.trim().length > 0)
-        .map((tc, index) => ({
-          id: `fallback_call_${index + 1}`,
-          name: String(tc.name).trim(),
-          arguments: parseArgs(tc.arguments),
-        }));
-      if (toolCalls.length > 0) {
-        return {
-          text: typeof parsed.reply === 'string' ? parsed.reply.trim() : '',
-          toolCalls,
-        };
+      } catch {
+        return {};
       }
     }
+    return {};
+  };
 
-    const singleName =
-      typeof parsed.tool === 'string' && parsed.tool.trim()
-        ? parsed.tool.trim()
-        : typeof parsed.name === 'string' && parsed.name.trim()
-          ? parsed.name.trim()
-          : '';
-    if (singleName) {
-      return {
-        text: typeof parsed.reply === 'string' ? parsed.reply.trim() : '',
-        toolCalls: [
-          {
-            id: 'fallback_call_1',
-            name: singleName,
-            arguments: parseArgs(parsed.arguments),
-          },
-        ],
+  const collectedCalls: UnifiedToolCall[] = [];
+  let extractedReply = '';
+
+  for (const candidate of candidates) {
+    if (!candidate.startsWith('{') || !candidate.endsWith('}')) continue;
+    try {
+      const parsed = JSON.parse(candidate) as {
+        reply?: unknown;
+        tool_calls?: Array<{ name?: unknown; arguments?: unknown }>;
+        tool?: unknown;
+        name?: unknown;
+        arguments?: unknown;
       };
-    }
 
-    return null;
-  } catch {
+      if (typeof parsed.reply === 'string' && parsed.reply.trim() && !extractedReply) {
+        extractedReply = parsed.reply.trim();
+      }
+
+      if (Array.isArray(parsed.tool_calls)) {
+        for (const tc of parsed.tool_calls) {
+          if (typeof tc?.name === 'string' && tc.name.trim().length > 0) {
+            collectedCalls.push({
+              id: `fallback_call_${collectedCalls.length + 1}`,
+              name: String(tc.name).trim(),
+              arguments: parseArgs(tc.arguments),
+            });
+          }
+        }
+        continue;
+      }
+
+      const singleName =
+        typeof parsed.tool === 'string' && parsed.tool.trim()
+          ? parsed.tool.trim()
+          : typeof parsed.name === 'string' && parsed.name.trim()
+            ? parsed.name.trim()
+            : '';
+      if (singleName) {
+        collectedCalls.push({
+          id: `fallback_call_${collectedCalls.length + 1}`,
+          name: singleName,
+          arguments: parseArgs(parsed.arguments),
+        });
+      }
+    } catch {
+      // Skip malformed JSON candidate
+    }
+  }
+
+  if (collectedCalls.length === 0) {
     return null;
   }
+
+  const cleanedText = sanitizeAssistantReply(extractedReply || trimmed);
+  return {
+    text: cleanedText,
+    toolCalls: collectedCalls,
+  };
 }
 
 /**
@@ -722,13 +755,13 @@ export class AiChatService {
       );
 
       let effectiveToolCalls = completion.toolCalls;
-      let finalReply = completion.text;
+      let finalReply = sanitizeAssistantReply(completion.text);
 
       if (activeMode === 'librarian' && effectiveToolCalls.length === 0 && completion.text) {
         const fallbackParsed = parseChatToolFallback(completion.text);
         if (fallbackParsed && fallbackParsed.toolCalls.length > 0) {
           effectiveToolCalls = fallbackParsed.toolCalls;
-          finalReply = fallbackParsed.text;
+          finalReply = sanitizeAssistantReply(fallbackParsed.text);
         }
       }
 
@@ -868,7 +901,10 @@ export class AiChatService {
               this.adapterOptions
             );
             if (synthesis.text.trim()) {
-              finalReply = synthesis.text.trim();
+              const cleanedSynthesis = sanitizeAssistantReply(synthesis.text.trim());
+              if (cleanedSynthesis) {
+                finalReply = cleanedSynthesis;
+              }
             }
           } catch {
             // Fall back cleanly to deterministic Spanish summary below
@@ -930,6 +966,7 @@ export class AiChatService {
         }
       }
 
+      finalReply = sanitizeAssistantReply(finalReply);
       if (!finalReply) {
         finalReply = 'Recibido. ¿Hay algo más en lo que pueda ayudarte?';
       }

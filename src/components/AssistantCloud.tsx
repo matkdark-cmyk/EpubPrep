@@ -5,7 +5,6 @@ import {
   ArrowLeftRight,
   BookOpen,
   Check,
-  CheckCircle2,
   Database,
   ExternalLink,
   FolderOpen,
@@ -25,6 +24,7 @@ import {
   X,
 } from 'lucide-react';
 import type { SeriesCleanupConfirmOptions } from '../hooks/useAssistant.ts';
+import { sanitizeAssistantReply } from '../lib/assistantSanitizer.ts';
 import { MASCOT_SIZE_PX } from '../lib/mascotState.ts';
 import type {
   AiChatMessage,
@@ -200,7 +200,8 @@ function AssistantMessageContent({
   tone: AssistantBubbleTone;
 }) {
   const styles = getInlineToneClasses(tone);
-  const lines = content.replace(/\r\n/g, '\n').split('\n');
+  const safeContent = sanitizeAssistantReply(content);
+  const lines = safeContent.replace(/\r\n/g, '\n').split('\n');
   const blocks: ReactNode[] = [];
   let i = 0;
   let blockKey = 0;
@@ -1217,21 +1218,6 @@ export function AssistantCloud({
                   <AssistantMessageContent content={msg.content} tone={assistantTone} />
                 )}
               </div>
-
-              {/* Applied reversible tool badges */}
-              {msg.actions && msg.actions.length > 0 && (
-                <div className="flex flex-wrap gap-1">
-                  {msg.actions.map((action, idx) => (
-                    <span
-                      key={`${msg.id}-act-${idx}`}
-                      className="inline-flex items-center gap-1 rounded border border-[#C6D8D2] bg-[#F2F7F5] px-2 py-0.5 text-[10px] font-medium text-[#1F4E43] dark:border-[#2C4F45] dark:bg-[#192824] dark:text-[#6EC5AD]"
-                    >
-                      <CheckCircle2 className="h-3 w-3" />
-                      {action.summary}
-                    </span>
-                  ))}
-                </div>
-              )}
 
               {/* Mandatory 1-click confirmation card for series cleanup, workbench cleanup, discard_duplicates & prepare_nas_export */}
               {msg.pendingConfirmation &&
